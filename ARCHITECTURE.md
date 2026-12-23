@@ -129,6 +129,12 @@ equivalent of `reconcile` is `git commit`. An item deployed from fleet scope and
 later removed from the group becomes undeclared like any other, and prune cleans
 it up — that is how a fleet-scope retirement lands on every machine.
 
+`settle` adds no cell to this table. It asks, per extra, which existing cell the
+extra lands in — reconcile **add** at machine scope for "keep it", prune for
+"no", neither this run for "later" — then runs `install` and the prune in one
+journal run. What is declared at either scope is already agreed, so settle never
+offers reconcile **remove**; that stays `reconcile`'s.
+
 **Scope is a property of the declaration, not of the kind.** The finding
 registry answers per kind, so it can say "a missing extension is absorbed by
 `reconcile`" — and be wrong for the half of them a *bundle* declares, because
@@ -804,10 +810,13 @@ Enforcement steps that today re-run every `update` (git identity via
 `git config`, default shell via `chsh`) are `exec` with `run = always` + a drift
 hook, so `update` keeps re-asserting them.
 
-The two automated flows:
+The automated flows:
 
 - **`temper install [machine]`** — full converge: add missing packages, apply
   everything, run one-time setup + profiles + dconf reload.
+- **`temper settle`** — the `install` flow, preceded by one question per extra
+  (keep it in this machine's spec, remove it, or later) and followed by a prune
+  of what was not agreed. Same lifecycle as `install`.
 - **`temper update`** — upgrade packages + re-apply `always` + honor `ensure`
   (install-if-missing for the allowlist). Does **not** add newly-declared apps
   wholesale — adding an app is an `install`. *(Corrected from the first draft's

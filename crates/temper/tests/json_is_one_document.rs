@@ -9,7 +9,7 @@
 //! converge children into it. Each was fixed where it was found; nothing
 //! asserted the contract itself.
 //!
-//! Read-only and preview verbs only. `prune` and `reconcile` are run **without**
+//! Read-only and preview verbs only. `prune`, `reconcile` and `settle` are run **without**
 //! `--yes`, which makes them previews; the destructive halves are covered by the
 //! tests that exercise them deliberately.
 
@@ -71,7 +71,7 @@ impl Env {
 #[test]
 fn every_read_only_verb_emits_exactly_one_json_document() {
     let e = Env::new();
-    // `prune` and `reconcile` without `--yes` are previews. `install --dry-run`
+    // `prune`, `reconcile` and `settle` without `--yes` are previews. `install --dry-run`
     // writes nothing. `undo --list` is read-only.
     let invocations: &[&[&str]] = &[
         &["drift", "--json"],
@@ -80,6 +80,8 @@ fn every_read_only_verb_emits_exactly_one_json_document() {
         &["status", "--json"],
         &["prune", "--json"],
         &["reconcile", "--json"],
+        &["settle", "--json"],
+        &["settle", "--dry-run", "--json"],
         &["install", "--dry-run", "--json"],
         &["undo", "--list", "--json"],
         &["configure", "list", "--json"],
@@ -151,6 +153,19 @@ fn the_destructive_json_paths_emit_one_document() {
     serde_json::from_str::<serde_json::Value>(&stdout).unwrap_or_else(|err| {
         panic!("`reconcile --csw --yes --json` did not emit one document ({err}):\n{stdout}")
     });
+
+    // `settle --json --yes` converges and prunes before it prints — every child
+    // of both phases has its chance at stdout. The step deploys into the test's
+    // own HOME, and the retired file is put back so the prune has work.
+    fs::write(&doomed, "gone soon\n").unwrap();
+    let out = e.temper().args(["settle", "--json", "--yes"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|err| {
+        panic!("`settle --json --yes` did not emit one document ({err}):\n{stdout}")
+    });
+    assert_eq!(v["applied"], true, "it should have acted: {v}");
+    assert!(!doomed.exists(), "settle prunes a retired path: {v}");
+    assert!(e.fake_home.path().join("x.conf").exists(), "settle converges as install does: {v}");
 }
 
 /// `--verbose` composes with `--json`, and must not put a child's output in the

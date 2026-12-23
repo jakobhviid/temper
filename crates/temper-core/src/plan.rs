@@ -972,8 +972,8 @@ pub const KIND_ANSWERS: &[KindSpec] = &[
     KindSpec {
         name: "brew-package-extra",
         detects: Detects::Extra,
-        converge: &[Answer::Verb("temper prune")],
-        absorb: &[Answer::Verb("temper reconcile")],
+        converge: &[Answer::Verb("temper settle"), Answer::Verb("temper prune")],
+        absorb: &[Answer::Verb("temper settle"), Answer::Verb("temper reconcile")],
     },
     KindSpec {
         name: "flatpak-package",
@@ -984,8 +984,8 @@ pub const KIND_ANSWERS: &[KindSpec] = &[
     KindSpec {
         name: "flatpak-package-extra",
         detects: Detects::Extra,
-        converge: &[Answer::Verb("temper prune")],
-        absorb: &[Answer::Verb("temper reconcile")],
+        converge: &[Answer::Verb("temper settle"), Answer::Verb("temper prune")],
+        absorb: &[Answer::Verb("temper settle"), Answer::Verb("temper reconcile")],
     },
     KindSpec {
         name: "mas-package",
@@ -996,8 +996,8 @@ pub const KIND_ANSWERS: &[KindSpec] = &[
     KindSpec {
         name: "mas-package-extra",
         detects: Detects::Extra,
-        converge: &[Answer::Verb("temper prune")],
-        absorb: &[Answer::Verb("temper reconcile")],
+        converge: &[Answer::Verb("temper settle"), Answer::Verb("temper prune")],
+        absorb: &[Answer::Verb("temper settle"), Answer::Verb("temper reconcile")],
     },
     KindSpec {
         name: "vscode-package",
@@ -1008,8 +1008,8 @@ pub const KIND_ANSWERS: &[KindSpec] = &[
     KindSpec {
         name: "vscode-package-extra",
         detects: Detects::Extra,
-        converge: &[Answer::Verb("temper prune")],
-        absorb: &[Answer::Verb("temper reconcile")],
+        converge: &[Answer::Verb("temper settle"), Answer::Verb("temper prune")],
+        absorb: &[Answer::Verb("temper settle"), Answer::Verb("temper reconcile")],
     },
     KindSpec {
         name: "retired-package",
@@ -1051,14 +1051,14 @@ pub const KIND_ANSWERS: &[KindSpec] = &[
     KindSpec {
         name: "flatpak-remote-extra",
         detects: Detects::Extra,
-        converge: &[Answer::Verb("temper prune")],
-        absorb: &[Answer::Verb("temper reconcile")],
+        converge: &[Answer::Verb("temper settle"), Answer::Verb("temper prune")],
+        absorb: &[Answer::Verb("temper settle"), Answer::Verb("temper reconcile")],
     },
     KindSpec {
         name: "rpm-ostree-extra",
         detects: Detects::Extra,
-        converge: &[Answer::Verb("temper prune")],
-        absorb: &[Answer::Verb("temper reconcile")],
+        converge: &[Answer::Verb("temper settle"), Answer::Verb("temper prune")],
+        absorb: &[Answer::Verb("temper settle"), Answer::Verb("temper reconcile")],
     },
     KindSpec {
         name: "rpm-ostree",
@@ -1079,8 +1079,8 @@ pub const KIND_ANSWERS: &[KindSpec] = &[
     KindSpec {
         name: "dnf-extra",
         detects: Detects::Extra,
-        converge: &[Answer::Verb("temper prune")],
-        absorb: &[Answer::Verb("temper reconcile")],
+        converge: &[Answer::Verb("temper settle"), Answer::Verb("temper prune")],
+        absorb: &[Answer::Verb("temper settle"), Answer::Verb("temper reconcile")],
     },
     KindSpec {
         name: "apt",
@@ -1091,8 +1091,8 @@ pub const KIND_ANSWERS: &[KindSpec] = &[
     KindSpec {
         name: "apt-extra",
         detects: Detects::Extra,
-        converge: &[Answer::Verb("temper prune")],
-        absorb: &[Answer::Verb("temper reconcile")],
+        converge: &[Answer::Verb("temper settle"), Answer::Verb("temper prune")],
+        absorb: &[Answer::Verb("temper settle"), Answer::Verb("temper reconcile")],
     },
     KindSpec {
         name: "pacman",
@@ -1103,8 +1103,8 @@ pub const KIND_ANSWERS: &[KindSpec] = &[
     KindSpec {
         name: "pacman-extra",
         detects: Detects::Extra,
-        converge: &[Answer::Verb("temper prune")],
-        absorb: &[Answer::Verb("temper reconcile")],
+        converge: &[Answer::Verb("temper settle"), Answer::Verb("temper prune")],
+        absorb: &[Answer::Verb("temper settle"), Answer::Verb("temper reconcile")],
     },
     KindSpec {
         name: "brew-trust",
@@ -1115,8 +1115,8 @@ pub const KIND_ANSWERS: &[KindSpec] = &[
     KindSpec {
         name: "brew-trust-extra",
         detects: Detects::Extra,
-        converge: &[Answer::Verb("temper prune")],
-        absorb: &[Answer::Verb("temper reconcile")],
+        converge: &[Answer::Verb("temper settle"), Answer::Verb("temper prune")],
+        absorb: &[Answer::Verb("temper settle"), Answer::Verb("temper reconcile")],
     },
     // ---- GNOME extensions: all four cells. --------------------------------
     KindSpec {
@@ -1149,8 +1149,8 @@ pub const KIND_ANSWERS: &[KindSpec] = &[
     KindSpec {
         name: "gnome-extension-extra",
         detects: Detects::Extra,
-        converge: &[Answer::Verb("temper prune")],
-        absorb: &[Answer::Verb("temper reconcile")],
+        converge: &[Answer::Verb("temper settle"), Answer::Verb("temper prune")],
+        absorb: &[Answer::Verb("temper settle"), Answer::Verb("temper reconcile")],
     },
     // ---- Desktop dconf. ---------------------------------------------------
     KindSpec {
@@ -1401,6 +1401,17 @@ pub fn remediations(items: &[Finding]) -> Vec<Remediation> {
             command: command.to_string(),
         })
     };
+    // Both directions at once, decided per extra — the answer for an extra,
+    // so it leads: keep it in the spec, remove it, or leave it for later, then
+    // converge and prune what was not agreed (Principle #14).
+    if converges("temper settle") || absorbs("temper settle") {
+        push(
+            &mut out,
+            "decide each extra — keep it in the spec, remove it, or leave it for later — \
+             then make the machine match (asks first)",
+            "temper settle",
+        );
+    }
     // Machine → spec (converge the machine toward the declared state).
     if converges("temper install --packages-only") {
         push(
@@ -2842,7 +2853,7 @@ pub struct PrunePlan {
     /// between them and an irreversible removal.
     pub unremovable: Vec<(&'static str, String, &'static str)>,
     /// What this run leaves in place that it would otherwise act on, as
-    /// `(list, item, why)`: the items the user chose to keep (`--keep`, or `c` at
+    /// `(list, item, why)`: the items the user chose to keep (`--later`, or `c` at
     /// the confirm), whose `why` is `None`, and what stays because something that
     /// stays needs it — a kept item, or an edited repo file — with the reason.
     /// Not work, so not in `items()`; published in
@@ -3042,7 +3053,7 @@ impl PrunePlan {
     /// repo. Keeping an item works them out again; nobody is asked about them.
     pub const CONSEQUENCES: &'static [&'static str] = &["dependencies", "autoremove", "pacman_keys"];
 
-    /// What `prune` asks about one at a time and `--keep` can name — the grain
+    /// What `prune` asks about one at a time and `--later` can name — the grain
     /// `reconcile` asks at: each package, tap, extension, layered rpm, remote and
     /// file.
     pub fn choices(&self) -> Vec<(&'static str, String)> {
@@ -3053,7 +3064,7 @@ impl PrunePlan {
     }
 
     /// How one item is named on its own, without the verb — in a "keep" line,
-    /// and as `--keep` accepts it.
+    /// and as `--later` accepts it.
     pub fn name(list: &str, item: &str) -> String {
         match list {
             "packages" | "demote" | "residue" | "retired" => item.to_string(),
@@ -3067,11 +3078,11 @@ impl PrunePlan {
         }
     }
 
-    /// Whether `--keep <arg>` names this item: as `name` writes it (`brew jq`,
+    /// Whether `--later <arg>` names this item: as `name` writes it (`brew jq`,
     /// `apt cowsay`, `tap a/b`), as the plan holds it (`a/b`, a uuid, a path), or
     /// by the package's bare name (`jq`). A path matches with `~` expanded too,
     /// because the shell expands it before temper sees it.
-    fn named_by(list: &str, item: &str, arg: &str) -> bool {
+    pub fn named_by(list: &str, item: &str, arg: &str) -> bool {
         if arg == item || arg == Self::name(list, item) {
             return true;
         }
@@ -3086,8 +3097,8 @@ impl PrunePlan {
         }
     }
 
-    /// The items `--keep` names, from this plan's choices. An argument that names
-    /// none is an error, not a warning: `--keep jqq --yes` would otherwise remove
+    /// The items `--later` names, from this plan's choices. An argument that names
+    /// none is an error, not a warning: `--later jqq --yes` would otherwise remove
     /// the `jq` it was written to protect.
     pub fn resolve_keep(&self, args: &[String]) -> Result<Vec<(&'static str, String)>> {
         let choices = self.choices();
@@ -3105,12 +3116,12 @@ impl PrunePlan {
                     .any(|(l, i)| Self::CONSEQUENCES.contains(l) && Self::named_by("packages", i, arg))
                 {
                     bail!(
-                        "--keep {arg}: it goes because of what else is pruned — keep the \
+                        "--later {arg}: it goes because of what else is pruned — keep the \
                          package that frees it, and it stays too"
                     );
                 }
                 bail!(
-                    "--keep {arg} names nothing this prune would act on — nothing was \
+                    "--later {arg} names nothing this prune would act on — nothing was \
                      removed; `temper prune --dry-run` lists what it would"
                 );
             }
@@ -3402,7 +3413,7 @@ fn still_installed(wanted: &[(packages::Manager, String)]) -> Vec<String> {
 /// The `retire_packages` entries still installed: what drift reports and prune
 /// removes, from one list so the two cannot disagree. A manager that could not
 /// be asked contributes none — it cannot say the package is there.
-fn retired_installed(home: &Path, machine: &Machine) -> Result<Vec<packages::Pkg>> {
+pub fn retired_installed(home: &Path, machine: &Machine) -> Result<Vec<packages::Pkg>> {
     let unwanted: Vec<packages::Pkg> = crate::manifest::effective_retire_packages(home, machine)?
         .iter()
         .filter_map(|t| packages::parse(t).ok())
@@ -3638,7 +3649,7 @@ mod prune_plan_tests {
         }
     }
 
-    /// `--keep` takes a name the way prune shows it, or the bare name.
+    /// `--later` takes a name the way prune shows it, or the bare name.
     #[test]
     fn keep_takes_the_name_prune_shows_or_the_bare_one() {
         let p = several();
@@ -3656,7 +3667,7 @@ mod prune_plan_tests {
         assert_eq!(keep(&expanded), vec![("residue", "~/.config/gone".to_string())]);
     }
 
-    /// A `--keep` that matches nothing is not a no-op: the run it guards would
+    /// A `--later` that matches nothing is not a no-op: the run it guards would
     /// remove the thing a typo meant to protect.
     #[test]
     fn a_keep_that_names_nothing_stops_the_run() {

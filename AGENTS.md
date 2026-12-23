@@ -265,6 +265,13 @@ pushing:
    `package_kind`). Copying it into the scrape is what let three copies of the
    assertion list drift apart.
 
+6b. **Does `settle` ask about it?** An extra kind that `prune` removes and
+   `reconcile` absorbs names `temper settle` in both cells, and
+   `settle::questions` pairs the prune item with its reconcile candidate —
+   otherwise the question offers no "yes". A new prune list must join settle's
+   `ASKED` or `AGREED`, or `PrunePlan::CONSEQUENCES`; a test fails until it does,
+   because a list in none of them would be removed without a question.
+
 7. **Is the converge revertible, and does the user learn that BEFORE
    confirming?** `undo` covers less on macOS than on Linux (`setkey(defaults)`
    is deliberately not journaled), and a run whose only changes were unjournaled

@@ -9,18 +9,24 @@ folder, not just author one.
 > onto temper's verbs.
 
 The mental model: a machine has a **declared spec** (the folder) and a **live
-state**. Every loop either converges the machine toward the spec
+state**, and the spec is what the machine has been agreed to hold (Principle
+#14). Every loop either converges the machine toward the spec
 (**spec→machine**) or absorbs the machine's reality into the spec
-(**spec←machine**). `drift` shows the gap and names both directions.
+(**spec←machine**). `drift` shows the gap and names both directions; `settle`
+does both in one run, choosing the direction for each extra by asking you.
 
 The spec is always written on the left and the arrow shows which way the state
 moves, so the two are told apart at a glance rather than by remembering which
 word came first.
 
-**How Jakob works it (the short version):** `drift` is the hub — run it, read the
-**Next steps**, run the command it names. Absorbing an ad-hoc change goes through
-`reconcile` (per-item), or `reconcile --csw` when the machine is simply right.
-The fleet is **authored in one
+**How Jakob works it (the short version):** `drift` shows the gap and **`settle`**
+closes it. settle asks about each extra — keep it, no, or decide later — then
+converges and removes what nobody kept, in one run (§3). The friction is
+deliberate: nothing installed by hand stays unless someone says yes to it, which
+is how a tried-once tool or a forgotten experiment leaves the machine. `reconcile`
+is the spec-side verb for what settle does not ask about — dropping a declaration
+you removed on purpose, desktop keys — or `reconcile --csw` when the machine is
+simply right. The fleet is **authored in one
 place** (this folder, in git) and **run per-machine** (locally, or over ssh — see
 §Fleet). `restore-dconf` is used both when bringing a desktop back up *and* mid-life to
 snap GNOME/Ptyxis back to the known-good snapshot.
@@ -289,7 +295,104 @@ verdict ("Nothing to update.", about *its* remotes) is never shown as temper's.
 > `auto` upgrades unattended — **only temper**, never your other packages.
 > (`temper upgrade` is an alias for `temper update`.)
 
-## 3. The drift loop (the core habit)
+## 3. Settle a machine (the core habit)
+
+**When:** drift lists extras — you installed or tried something by hand — or you
+just pulled a fleet change. This is the loop you run most.
+
+```sh
+temper settle
+```
+
+settle asks one question per extra (installed here, declared nowhere), then makes
+the machine match what was agreed:
+
+```text
+settle atlas: 2 extra(s) on this machine, not in the spec
+  Enter answers no. Later leaves it in place this run, and settle asks again next time.
+
+  brew jq — on this machine, not in the spec
+    keep it? [y] yes, add it to the spec · [N] no, remove it · [l] decide later y
+
+  flatpak "Flatseal" (com.github.tchx84.Flatseal) — on this machine, not in the spec
+    keep it? [y] yes, add it to the spec · [N] no, remove it · [l] decide later l
+```
+
+- **yes** adds it to this machine's own spec — its Brewfile, or the matching
+  list in its `[[machine]]` block — where `reconcile` writes. Never a bundle.
+- **no** (Enter) removes it, with the dependencies only it needed, as `prune`
+  does. An extra something installed still needs is marked as a dependency
+  instead (it leaves with what needs it), and the question says so; a tap is
+  untrusted.
+- **later** leaves it installed and out of the spec for this run. `drift` keeps
+  listing it, and the next settle asks again — the answer for something you are
+  trying out.
+
+Where this machine has nowhere to declare an extra — a brew package on a machine
+with no `brewfile` — the question offers only no and later, and says why.
+
+Then one plan and one confirm:
+
+```text
+settle atlas
+add to the spec
+  + brew "jq"  → brewfiles/atlas
+remove
+  - brew cowsay
+left for later
+  · flatpak "Flatseal" (com.github.tchx84.Flatseal)
+then it converges the machine as `temper install` does: missing packages, config.
+⚠ `temper undo` reverts the spec edits and what the converge installs — not the removals.
+
+settle atlas? this adds 1 to the spec, uninstalls 1 package(s) [y/N]
+```
+
+The run writes the spec edits, converges exactly as `install` does (repos,
+missing packages, config, one password ask), then prunes everything not agreed.
+If the converge changes what a removal frees, the new work is listed and asked
+about before it happens. On a git-backed home the spec edit is committed as
+`save` would when `[git].auto_commit` is on, and reminded about otherwise.
+
+What settle does not ask about:
+
+- **Declared items.** They are agreed already: a missing package is installed and
+  drifted config re-applied. To drop a declaration you removed on purpose, run
+  `temper reconcile`.
+- **What the spec already removes.** A file a dropped step left behind, and a
+  retired path or package, are in the plan's remove list, never asked about.
+- **Desktop keys.** dconf drift is `reconcile` (absorb) or `restore-dconf` (reset).
+- **Ignoring.** "Not mine to manage" is a different question from "do I want
+  this?", and offered beside it, it is the one answer that hides bloat for good.
+  Silence an extra with `[machine.ignore]`, or `reconcile`'s `i`.
+- **What it cannot see.** A package manager that is `unavailable` contributes no
+  questions and no removals.
+
+**Without prompts.** `--add NAME` and `--later NAME` answer one extra each
+(repeatable; a name as `prune` takes it — `jq`, `brew jq`, a uuid, a tap).
+`--yes` answers no to every other extra and skips the confirm. `--dry-run` shows
+the questions and the plan and changes nothing. A name that matches no extra
+stops the run before anything happens.
+
+```sh
+temper settle --dry-run
+temper settle --add jq --later com.github.tchx84.Flatseal --yes
+```
+
+`--json` without `--yes` is a preview: `questions` — each with `item`, `list`,
+`answer`, `answered` (false: no one answered, so it defaults to no) and
+`declare` (the file a yes writes) — and the `prune` plan. With `--yes` it runs
+and adds `applied`, `install`, `removed`, `failed` and `reboot`.
+
+**One run, one undo.** The spec edits and the converge are one run in the
+journal, so `temper undo` reverts both. Removals cannot be undone, and the plan
+says so before you confirm.
+
+settle is `reconcile`'s add answer, `install` and `prune --later` in the one order
+that does not undo itself. Run apart, the order is yours to get right:
+`reconcile --csw` before `install` drops everything the fleet added that this box
+has not installed yet, and `prune` before deciding removes what you meant to keep.
+
+## 3b. The drift loop (reading each finding)
 
 **When:** anytime you want to know "is this machine what I said it should be?" —
 read-only, so run it freely.
@@ -314,7 +417,9 @@ of the drift. You pick a direction and run what it prints:
 > sources, pacman repos and their keys — are written outside the journal, so they
 > are counted apart: `… 0 changed, 2 repo file(s) written`.
 
-- **Packages installed but not declared (extras):** decide the direction —
+- **Packages installed but not declared (extras):** `temper settle` decides
+  each one — keep it, remove it, or decide later — and enforces the answers
+  (§3). Or take one direction for all of them:
   - converge spec→machine: `temper prune` (uninstall them, asks first — `c`
     at the confirm chooses per item);
   - absorb spec←machine: `temper reconcile` (interactively add/drop).
@@ -365,18 +470,18 @@ of the drift. You pick a direction and run what it prints:
 > step that fails there names the command that works from it —
 > `sudo flatpak install --system <ids>` or `sudo flatpak uninstall --system <ids>`.
 
-> **Prune some, keep the rest.** The confirm is `[y/N/c]`: `c` goes through the
-> plan one item at a time — each package, tap, extension, layered rpm, remote
-> and file, the grain `reconcile` asks at — and Enter keeps the item. Flatpaks
-> and App Store apps are named as they show themselves (`flatpak "Flatseal"
-> (com.github.tchx84.Flatseal)`). `--keep NAME` makes the same choice without
-> asking, and is how a `--json` run makes it; it is repeatable, and takes a
-> package by name (`jq`) or as the preview lists it (`brew jq`), a tap, an
-> extension uuid, a remote or a path. A `--keep` that names nothing in the plan
-> stops the run before anything is removed.
+> **Prune some, leave the rest for later.** The confirm is `[y/N/c]`: `c` goes
+> through the plan one item at a time — each package, tap, extension, layered
+> rpm, remote and file, the grain `reconcile` asks at — and Enter leaves the item
+> for later. Flatpaks and App Store apps are named as they show themselves
+> (`flatpak "Flatseal" (com.github.tchx84.Flatseal)`). `--later NAME` makes the
+> same choice without asking, and is how a `--json` run makes it; it is
+> repeatable, and takes a package by name (`jq`) or as the preview lists it
+> (`brew jq`), a tap, an extension uuid, a remote or a path. A `--later` that
+> names nothing in the plan stops the run before anything is removed.
 >
 > ```sh
-> temper prune --keep jq --keep org.gnome.Boxes
+> temper prune --later jq --later org.gnome.Boxes
 > ```
 >
 > The answers are the confirm: what you said `y` to is removed without a second
@@ -396,12 +501,12 @@ of the drift. You pick a direction and run what it prints:
 > said and not asked. A `+` line is work the first preview did not show, and
 > prune asks again before doing it. Freed dependencies, a package manager's
 > autoremove and pacman keys follow from the rest and are never asked about one
-> by one; `--keep oniguruma` says to keep what frees it.
+> by one; `--later oniguruma` says to leave what frees it for later.
 >
-> Kept is for this run only. Nothing is written to the spec, `drift` still
+> Later is for this run only. Nothing is written to the spec, `drift` still
 > reports the item, and the next `prune` offers it again — the answer for a
-> package you are trying out. The summary says so and names the two ways to
-> settle it: declare it (`reconcile`) or silence it (`[machine.ignore]`).
+> package you are trying out. The summary says so and names the ways to decide
+> it for good: `settle` (keep, no or later) or silence it (`[machine.ignore]`).
 > `--json` lists what stayed under `kept`, as `{list, item, why}` — `list` is the
 > key the item would otherwise be under, and `why` is null for what you chose.
 - **dnf / apt / pacman:** an extra is only what was installed by name since the
@@ -410,10 +515,10 @@ the dependencies only it needed (all listed in the preview), and keeps one that
 something installed still needs, marked as a dependency. drift also flags a
 declared package the package manager holds only as a dependency, which `install`
 marks as yours. §9c has the whole loop.
-- **GNOME extensions installed but not declared:** three answers, like packages —
-`temper reconcile` declares it for **this machine** (its own `gnome_extensions`
-list), `temper prune` uninstalls it (asks first), or
-`[ignore].gnome_extensions` silences it.
+- **GNOME extensions installed but not declared:** like packages —
+`temper settle` asks keep, no or later; or `temper reconcile` declares it for
+**this machine** (its own `gnome_extensions` list), `temper prune` uninstalls it
+(asks first), or `[ignore].gnome_extensions` silences it.
 - **A GNOME extension is installed but switched off:** that is a state the
 declaration carries, so it drifts. A bare uuid means *installed and enabled*, so
 a switched-off one reports `gnome-extension-enable` and `install` turns it on.
@@ -471,9 +576,9 @@ clear is both wrong and unactionable.
 
 **Tap-trust drifted** (`[brew].trust`): a declared tap that isn't trusted
   (brew silently skips its formulae) → `temper install`/`update` re-trusts it;
-  a tap trusted on the machine but not declared → `temper reconcile` absorbs it
-  into `[brew].trust` (or `[ignore].tap`), or `temper prune` `brew untrust`s it
-  (the spec→machine mirror). `[ignore].tap` suppresses the extra either way.
+  a tap trusted on the machine but not declared → `temper settle` asks keep, no
+  or later; `temper reconcile` absorbs it into this machine's `brew_trust` (or
+  `[ignore].tap`), or `temper prune` `brew untrust`s it (the spec→machine mirror). `[ignore].tap` suppresses the extra either way.
 
   All of that needs the spec to declare **at least one** tap somewhere. A folder
   that never mentions taps has no opinion about them, so drift reports none and
@@ -504,9 +609,13 @@ temper install --packages-only
 
 ## 5. Absorb ad-hoc changes back into the spec
 
-**When:** you installed/changed something directly on the machine and want the
-spec to reflect it (spec←machine). **The default habit is `reconcile`** — it's
-per-item and surgical, so nothing lands in the spec without you saying so.
+**When:** you changed something on the machine on purpose and want the spec to
+say so, without converging or removing anything (spec←machine). For extras,
+`settle` (§3) asks the same question and then enforces the answer; `reconcile` is
+the spec-only half, and the verb for what settle does not ask about — a
+declaration you removed on purpose, an extension switched off, desktop keys, an
+extra to route to `[machine.ignore]`. It is per item, so nothing lands in the
+spec without you saying so.
 
 ```sh
 temper reconcile   # the go-to: interactively add extras / drop missing entries /
@@ -954,7 +1063,7 @@ names. `dependencies` (freed) and `demote` (kept as dependencies), brew's
 included, hold `"<manager> <name>"` strings, `autoremove` names the package managers
 whose own autoremove will run, `unremovable` holds `{manager, name, why}`
 objects, `unavailable` names package managers it could not ask, `kept` what you
-chose to leave in place (§3), and `failed` names anything that did not go as
+chose to leave in place (§3b), and `failed` names anything that did not go as
 planned.
 
 **`undo`.** It reverts an install the same way: it removes what the run
@@ -1100,13 +1209,8 @@ skipped instead of quietly widening its remit.
 
 ## Save spec changes to git (so the folder doesn't drift)
 
-> **Used to run `temper backup`?** It was split: its dconf half is now
-> `temper snapshot-dconf` (§6), and its package half is `temper reconcile` — per item,
-> or `--csw` for all of them (§5). A machine that isn't in the folder at all
-> starts with `temper init` (§0). See the README's "If you used `temper backup`".
-
-`init`, `reconcile` and `snapshot-dconf` — and any hand edit — change the
-temper-home *folder*, not a machine. If that folder is a git repo, temper helps
+`init`, `reconcile`, `snapshot-dconf` and `settle`'s "yes" answers — and any hand
+edit — change the temper-home *folder*. If that folder is a git repo, temper helps
 you persist those changes so it doesn't silently drift:
 
 - Whenever the folder is left dirty, **any** command hints — the spec-writing
@@ -1210,6 +1314,10 @@ which is why it has verbs of its own.
 | retirements (`retire`, `retire_packages`) | `prune` enacts them | you author them by hand; `temper retired` reviews them |
 | assertions (`[[assert]]`) | nothing — drift-only, you resolve the condition | n/a |
 
+`settle` reaches every row where `prune` removes an extra and `reconcile` absorbs
+one — packages, GNOME extensions, flatpak remotes, layered rpms, dnf/apt/pacman
+and tap-trust — asking which per item, and converges every row `install` does.
+
 So `snapshot-dconf` captures the **dconf** row and nothing else; a leftover finding
 from any other row is not that verb failing. A **profile** is the one row whose
 converge is deliberately absent from `update`: `drift` tells you it is missing and
@@ -1222,6 +1330,7 @@ so rather than naming a command that cannot work.
 
 | You want… | Direction | Command |
 |---|---|---|
+| Decide each extra, then the machine matches the spec | both, per extra | `settle` |
 | Machine to match the spec (packages) | spec→machine | `install --packages-only` / `prune` |
 | Machine to match the spec (config) | spec→machine | `install` |
 | Spec to match the machine (per item) | spec←machine | `reconcile` |

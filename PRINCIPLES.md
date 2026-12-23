@@ -250,6 +250,33 @@ here too, so that collision is already live. `snapshot-dconf`, not
 `snapshot-gnome` — the mechanism is the store, and dconf runs under KDE as well.
 Renames ship with serde/verb aliases; the old name keeps parsing.
 
+## 14. The spec is an agreement, and an extra nobody agreed to is bloat
+
+The folder is not a record of what a machine happens to hold. It is what the
+machine has been agreed to hold. `reconcile` is how that agreement is reached;
+`install` and `prune` hold the machine to it. Both directions exist because on a
+personal machine a change made by hand is often meant. A server tool can treat
+every such change as an error to revert; temper cannot.
+
+Often is not always, though. Most of what builds up on a developer machine was
+tried once, or installed for one job and forgotten, and undoing that build-up is
+half of what temper is for. So the friction is deliberate: nothing enters the
+spec unless someone says yes to it. An extra nobody has decided on is not agreed.
+`settle` asks about each one — keep it, no, or decide later — and Enter is no:
+it removes what nobody kept. Later is a choice made for one run, so it is asked
+about again next time. That is how a package you are trying out stays a trial
+instead of becoming a resident.
+
+Ignoring is not among those answers. "This is not mine to manage" (an image's
+own apps) is a different question from "do I want this?", and offered beside it
+it is the one answer that hides bloat for good. It stays a deliberate edit to
+`[ignore]`.
+
+This rules out choosing the direction from history ("the machine changed since
+last time, so the machine wins"). It would remove the questions, and with them
+the one point where bloat gets noticed. Memory may shorten a question. It may not
+answer one.
+
 ---
 
 ### Prior art we are deliberately lighter than
@@ -263,3 +290,18 @@ Renames ship with serde/verb aliases; the old name keeps parsing.
 - **dotsync** (sibling) — continuous cloud-folder dotfile *sync*. Different
   lifecycle; `temper` composes alongside it and reuses its `adopt` verb, does not
   absorb it.
+- **Puppet / Salt / Flux** — a loop that converges spec→machine and reverts every
+  hand change. Right for servers, where a hand change is a mistake. temper
+  converges on request and asks about extras instead of reverting them, because on
+  a desktop a hand change is often meant (#14).
+- **Terraform** — plan/apply over a state file, and it destroys only what it
+  created. temper uses that ownership rule where a manager is not whole-machine:
+  the deployed-file ledger, the remotes it added, the distro package baseline.
+- **brew bundle** — `install` / `check` / `cleanup` / `dump` are temper's
+  `install` / `drift` / `prune` / `reconcile --csw` for a single manager. temper
+  extends that shape across managers, config and the fleet/machine scopes, and
+  makes the absorb direction ask per item rather than dump everything.
+- **aconfmgr** (Arch) — `save` dumps every difference into a file you sort by
+  hand, `apply` installs and removes in one pass. The closest relative: both
+  directions, with a human deciding what is agreed. temper asks per item instead
+  of handing over an unsorted file.

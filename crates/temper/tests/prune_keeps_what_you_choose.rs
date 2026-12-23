@@ -1,6 +1,6 @@
 //! `prune` removes what you choose and leaves the rest in place, for this run.
 //!
-//! The choice is made per item — `c` at the confirm, or `--keep` — and the
+//! The choice is made per item — `c` at the confirm, or `--later` — and the
 //! half that matters is the executor, not the preview: `brew bundle cleanup`
 //! decides for itself what to remove, so a kept formula the file it reads does
 //! not name is uninstalled anyway, outside the plan the user confirmed.
@@ -130,7 +130,7 @@ fn extras(v: &serde_json::Value) -> Vec<&str> {
         .collect()
 }
 
-/// `--keep` takes the formula out of the plan, says so in `--json`, and hands
+/// `--later` takes the formula out of the plan, says so in `--json`, and hands
 /// it to brew as one that stays.
 #[test]
 fn a_kept_formula_is_left_installed() {
@@ -138,7 +138,7 @@ fn a_kept_formula_is_left_installed() {
     e.fake_brew();
     e.spec("");
 
-    let out = e.temper().args(["prune", "--json", "--keep", "trying-out"]).output().unwrap();
+    let out = e.temper().args(["prune", "--json", "--later", "trying-out"]).output().unwrap();
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(extras(&v), vec!["done-with"], "{v}");
     assert_eq!(
@@ -160,7 +160,7 @@ fn a_kept_formula_is_left_installed() {
     );
 }
 
-/// `c` asks about each item; Enter keeps it. The answers are the confirm: a plan
+/// `c` asks about each item; Enter leaves it for later. The answers are the confirm: a plan
 /// that only lost what was kept runs without a second question, and the summary
 /// says what keeping means next time.
 #[test]
@@ -191,8 +191,8 @@ fn choosing_per_item_prunes_only_what_you_said_yes_to() {
     assert!(
         stdout.contains("brew trying-out stays this run")
             && stdout.contains("the next prune asks again")
-            && stdout.contains("`temper reconcile` declares it"),
-        "the summary must say what keeping means and how to settle it: {stdout}"
+            && stdout.contains("`temper settle` asks keep, no or later"),
+        "the summary must say what later means and how to decide it for good: {stdout}"
     );
 
     let handed = e.handed();
@@ -253,7 +253,7 @@ fn keeping_every_item_removes_nothing() {
     assert!(read(&e.cleanup_log()).is_empty(), "cleanup ran: {}", read(&e.cleanup_log()));
 }
 
-/// A `--keep` that matches nothing stops the run: `--keep tryingout --yes`
+/// A `--later` that matches nothing stops the run: `--later tryingout --yes`
 /// would otherwise remove the formula it was written to protect.
 #[test]
 fn a_keep_that_matches_nothing_removes_nothing() {
@@ -263,7 +263,7 @@ fn a_keep_that_matches_nothing_removes_nothing() {
 
     let out = e
         .temper()
-        .args(["prune", "--yes", "--keep", "tryingout"])
+        .args(["prune", "--yes", "--later", "tryingout"])
         .output()
         .unwrap();
     assert!(!out.status.success());

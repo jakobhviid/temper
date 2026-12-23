@@ -299,14 +299,31 @@ fn hash(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
 
+/// The run every journal in this process writes into, once `one_run` is called.
+static ONE_RUN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn new_run_id() -> String {
+    let d = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    format!("{}-{:09}", d.as_secs(), d.subsec_nanos())
+}
+
+/// Make every journal this process opens from here on write into ONE run.
+///
+/// A verb built from other verbs — `settle` writes the spec, converges, then
+/// prunes — would otherwise leave a run per phase, and `temper undo` would
+/// revert only the last of them: the user asked for one thing and would have
+/// to undo it in pieces, in the right order, knowing how many there were.
+pub fn one_run() {
+    let _ = ONE_RUN.set(new_run_id());
+}
+
 impl Journal {
     pub fn begin() -> Journal {
-        let d = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
         Journal {
             root: state_root(),
-            id: format!("{}-{:09}", d.as_secs(), d.subsec_nanos()),
+            id: ONE_RUN.get().cloned().unwrap_or_else(new_run_id),
             entries: Vec::new(),
         }
     }
@@ -412,9 +429,17 @@ impl Journal {
         }
         let dir = self.root.join("runs").join(&self.id);
         fs::create_dir_all(&dir)?;
+        // Under `one_run`, an earlier phase may have committed to this run
+        // already: its entries come first, so undo (which walks backwards)
+        // reverts the later phase before the earlier one.
+        let mut entries = match fs::read(dir.join("manifest.json")) {
+            Ok(bytes) => serde_json::from_slice::<RunFile>(&bytes)?.entries,
+            Err(_) => Vec::new(),
+        };
+        entries.extend(self.entries);
         let run = RunFile {
             argv: std::env::args().collect(),
-            entries: self.entries,
+            entries,
         };
         let tmp = dir.join("manifest.json.tmp");
         fs::write(&tmp, serde_json::to_vec_pretty(&run)?)?;

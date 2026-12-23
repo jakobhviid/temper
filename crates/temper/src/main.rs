@@ -23,7 +23,7 @@ use clap_complete::Shell;
 
 use temper_core::{
     dconf, discovery, git, journal, machine, manifest, packages, plan, providers, reconcile,
-    settings, syspkg, ui,
+    settings, settle, syspkg, ui,
 };
 
 const REPO_URL: &str = "https://github.com/jakobhviid/temper";
@@ -122,10 +122,11 @@ enum Cmd {
     /// never removed. Everything is in the preview before you confirm.
     ///
     /// The confirm takes `c` to choose per item — each package, tap, extension,
-    /// remote and file, as `reconcile` asks — and `--keep` makes the same choice
+    /// remote and file, as `reconcile` asks — and `--later` makes the same choice
     /// without asking. The answers are the confirm: prune asks again only for
-    /// work they did not cover. What you keep is left in place for this run
-    /// only: nothing is written to the spec, and the next `prune` offers it again.
+    /// work they did not cover. What you leave for later stays in place for this
+    /// run only: nothing is written to the spec, and the next `prune` offers it
+    /// again. To decide each extra for good, run `settle`.
     Prune {
         /// List what would be removed without removing anything.
         #[arg(long)]
@@ -136,8 +137,40 @@ enum Cmd {
         /// Leave this item in place, this run only. Repeatable. A package by name
         /// (`jq`) or as prune lists it (`brew jq`), a tap, an extension uuid, a
         /// remote or a path. A name that matches nothing is an error.
+        #[arg(long, value_name = "NAME", alias = "keep")]
+        later: Vec<String>,
+    },
+    /// Decide each extra, then make the machine match the spec.
+    ///
+    /// The spec is what this machine has been agreed to hold. For each extra —
+    /// installed here, declared nowhere — settle asks one question: keep it (it
+    /// is added to this machine's own spec), no (it is removed), or decide later
+    /// (left in place this run, asked again next time). Enter answers no. Then it
+    /// shows the whole plan, confirms once, and runs it: the spec edits, a
+    /// converge exactly as `install` does, and a prune of everything not agreed.
+    ///
+    /// Declared items are already agreed, so they are installed without asking;
+    /// to drop one, use `reconcile`. Files a dropped step left and retired paths
+    /// are agreed removals and are listed, not asked about. Desktop keys are not
+    /// part of it: `reconcile` absorbs them and `restore-dconf` restores them.
+    ///
+    /// One run in the journal: `undo` reverts the spec edits and what the
+    /// converge installed. Removals cannot be undone, and the plan says so.
+    Settle {
+        /// Answer "keep it" for this extra without asking. Repeatable; names as
+        /// for `prune --later`.
         #[arg(long, value_name = "NAME")]
-        keep: Vec<String>,
+        add: Vec<String>,
+        /// Answer "decide later" for this extra without asking. Repeatable.
+        #[arg(long, value_name = "NAME")]
+        later: Vec<String>,
+        /// Show the questions and the plan without asking or changing anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Answer "no" for every extra not named by --add or --later, and skip
+        /// the confirmation. Under --json, applying needs --yes.
+        #[arg(long)]
+        yes: bool,
     },
     /// Scaffold THIS machine into the folder, then seed it from live state.
     ///
@@ -445,7 +478,13 @@ fn run(cli: Cli) -> Result<()> {
         Some(Cmd::Update) => cmd_update(json, verbose)?,
         Some(Cmd::Drift { machine }) => cmd_drift(machine, json)?,
         Some(Cmd::Undo { run, list, dry_run }) => cmd_undo(run, list, dry_run, json)?,
-        Some(Cmd::Prune { dry_run, yes, keep }) => cmd_prune(dry_run, yes, &keep, json)?,
+        Some(Cmd::Prune { dry_run, yes, later }) => cmd_prune(dry_run, yes, &later, json)?,
+        Some(Cmd::Settle {
+            add,
+            later,
+            dry_run,
+            yes,
+        }) => cmd_settle(dry_run, yes, &add, &later, json, verbose)?,
         Some(Cmd::Init { name, role, yes }) => cmd_init(name, role, yes, json)?,
         Some(Cmd::Snapshot { machine, include_shared }) => cmd_snapshot(machine, include_shared, json)?,
         Some(Cmd::Adopt) => cmd_adopt(json)?,
@@ -1611,7 +1650,7 @@ fn cmd_prune(dry_run: bool, yes: bool, keep: &[String], json: bool) -> Result<()
         let ignore = manifest::effective_ignore(&home, &ft.ignore, &m)?;
         let trust = manifest::effective_trust(&home, &ft.brew.trust, &m)?;
         let mut prune_plan = plan::run_prune(&home, &m, &ignore, &trust)?;
-        // `--keep` is matched against the whole plan, so a name that matches
+        // `--later` is matched against the whole plan, so a name that matches
         // nothing stops the run before anything is removed.
         let mut kept = prune_plan.resolve_keep(keep)?;
         if !kept.is_empty() {
@@ -1638,7 +1677,7 @@ fn cmd_prune(dry_run: bool, yes: bool, keep: &[String], json: bool) -> Result<()
         // App Store ids and flatpak app ids, by the names the user knows them by
         // (lazily; only when the plan holds one), mirroring `drift`.
         let names = package_names(&prune_plan, &kept);
-        print_prune_preview(&prune_plan, &names);
+        print_prune_preview(&prune_plan, &names, true);
         // Over ssh, a system-wide flatpak removal needs a polkit password with no
         // way to ask for it — said before the confirm rather than after the failure.
         if providers::over_ssh() {
@@ -1790,7 +1829,10 @@ fn cmd_prune(dry_run: bool, yes: bool, keep: &[String], json: bool) -> Result<()
 }
 
 /// What a prune will do, then what it reports and what it leaves in place.
-fn print_prune_preview(p: &plan::PrunePlan, names: &BTreeMap<String, String>) {
+///
+/// `chosen` prints what the user chose to leave in place; `settle` lists those
+/// under its own headings, so it passes `false`.
+fn print_prune_preview(p: &plan::PrunePlan, names: &BTreeMap<String, String>, chosen: bool) {
     for (mgr, name) in &p.packages {
         println!("  - {}", package_label(mgr.as_str(), name, names));
     }
@@ -1834,7 +1876,8 @@ fn print_prune_preview(p: &plan::PrunePlan, names: &BTreeMap<String, String>) {
         let name = item_label(list, item, names);
         let line = match why {
             Some(why) => format!("· keep {name} — {why}"),
-            None => format!("· keep {name}"),
+            None if chosen => format!("· {name} — left for later"),
+            None => continue,
         };
         println!("  {}", ui::dim(&line));
     }
@@ -1892,7 +1935,7 @@ fn choose_what_to_keep(
 ) -> Vec<(&'static str, String)> {
     println!(
         "\n{}",
-        ui::bold("Choose per item — y prunes it, Enter keeps it for this run:")
+        ui::bold("Choose per item — y prunes it, Enter leaves it for later:")
     );
     let mut kept = Vec::new();
     for (list, item) in p.choices() {
@@ -1927,8 +1970,403 @@ fn print_kept_hint(p: &plan::PrunePlan, names: &BTreeMap<String, String>) {
     // A file has no spec entry to absorb it into and no ignore list; an extra has both.
     if chosen.iter().any(|(l, _)| !matches!(*l, "residue" | "retired")) {
         println!(
-            "  To settle {which} for good: `temper reconcile` declares it, `[machine.ignore]` silences it."
+            "  To decide {which} for good: `temper settle` asks keep, no or later; `[machine.ignore]` silences it."
         );
+    }
+}
+
+/// Decide each extra — keep it, no, or later — then make the machine match the
+/// spec: the spec edits, a converge as `install` does, and a prune of everything
+/// not agreed (Principle #14). One journal run, so one `undo`.
+fn cmd_settle(
+    dry_run: bool,
+    yes: bool,
+    add: &[String],
+    later_args: &[String],
+    json: bool,
+    verbose: bool,
+) -> Result<()> {
+    let home = find_home_pulling()?;
+    let ft = load_fleet(&home)?;
+    let m = machine::resolve(&ft, None)?;
+    // Before a single question: answers that lead to a run `install` refuses
+    // would be wasted, and the spec edits would already be written.
+    if !dry_run && m.os != machine::current_os() {
+        anyhow::bail!(
+            "refusing to settle '{}' (os={}) on a {} host — run it on that machine, or \
+             pass --dry-run to preview",
+            m.name,
+            m.os,
+            machine::current_os()
+        );
+    }
+    let ignore = manifest::effective_ignore(&home, &ft.ignore, &m)?;
+    let trust = manifest::effective_trust(&home, &ft.brew.trust, &m)?;
+    let rec = reconcile::plan_packages(&home, &m, &ignore, &trust)?;
+    let first = plan::run_prune(&home, &m, &ignore, &trust)?;
+    let retired = plan::retired_installed(&home, &m)?;
+    let qs = settle::questions(&first, &rec, &retired);
+    let pre = settle::preanswer(&qs, add, later_args)?;
+    let names = package_names(&first, &[]);
+
+    // The questions. Enter is "no": an extra nobody agreed to goes (#14). The
+    // confirm below lists every removal before anything happens.
+    let interactive = !json && !dry_run && !yes;
+    let unasked = pre.iter().filter(|a| a.is_none()).count();
+    if interactive && unasked > 0 {
+        println!(
+            "{} {}",
+            ui::bold(&format!("settle {}:", m.name)),
+            ui::bold(&format!("{unasked} extra(s) on this machine, not in the spec"))
+        );
+        println!(
+            "{}",
+            ui::dim("  Enter answers no. Later leaves it in place this run, and settle asks again next time.")
+        );
+    }
+    let mut answers: Vec<settle::Answer> = qs
+        .iter()
+        .zip(&pre)
+        .map(|(q, p)| match p {
+            Some(a) => *a,
+            None if interactive => prompt_settle(q, &names),
+            None => settle::Answer::Remove,
+        })
+        .collect();
+
+    // A remote is declared with its url, which only the machine has.
+    let live_remotes = if qs
+        .iter()
+        .zip(&answers)
+        .any(|(q, a)| *a == settle::Answer::Add && matches!(q.declare, Some(settle::Declare::Remote(_))))
+    {
+        providers::flatpak_remotes_installed().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let (edits, undeclarable) = settle::edits(&qs, &answers, &rec, |name| {
+        live_remotes
+            .iter()
+            .find(|(n, u)| n == name && !u.trim().is_empty())
+            .map(|(_, u)| u.clone())
+    });
+    for i in undeclarable {
+        if !json {
+            println!(
+                "  {} could not read {}'s url, so it cannot be declared — left for later",
+                ui::yellow(ui::g_warn()),
+                qs[i].item
+            );
+        }
+        answers[i] = settle::Answer::Later;
+    }
+
+    // The plan the run follows: prune leaves in place what was agreed and what
+    // was left for later, worked out again because what a removal frees depends
+    // on everything removed with it.
+    let kept = settle::kept_from_prune(&qs, &answers);
+    let shown = if kept.is_empty() {
+        first
+    } else {
+        plan::run_prune_keeping(&home, &m, &ignore, &trust, &kept)?
+    };
+    let picked = |want: settle::Answer| -> Vec<&settle::Question> {
+        qs.iter().zip(&answers).filter(|(_, a)| **a == want).map(|(q, _)| q).collect()
+    };
+    let (adding, deferring) = (picked(settle::Answer::Add), picked(settle::Answer::Later));
+    let nothing = edits.is_empty() && shown.is_empty();
+
+    if json && (dry_run || !yes) {
+        let mut doc = settle_json(&m.name, &qs, &answers, &pre, &rec, &shown);
+        doc["dry_run"] = serde_json::json!(dry_run);
+        doc["applied"] = serde_json::json!(false);
+        println!("{doc}");
+        return Ok(());
+    }
+
+    if !json {
+        print_settle_plan(&m.name, &adding, &deferring, &shown, &rec, &names, nothing);
+    }
+    if dry_run {
+        println!("settle {}: dry-run, nothing changed.", m.name);
+        return Ok(());
+    }
+    if !nothing && !yes {
+        let mut effects = Vec::new();
+        if !adding.is_empty() {
+            effects.push(format!("adds {} to the spec", adding.len()));
+        }
+        effects.extend(shown.effects());
+        if !prompt_no(&format!("\nsettle {}? this {}", m.name, effects.join(", "))) {
+            println!("aborted — nothing changed.");
+            return Ok(());
+        }
+    }
+
+    // One run in the journal for the whole of it.
+    journal::one_run();
+    // Root is asked for the way `install` asks — once, up front, inside the
+    // converge — and `prune` reuses it as it does after any converge. Held warm
+    // across both, so the gap between them cannot let it lapse.
+    let _sudo = temper_core::sudo::keep_alive();
+    if !edits.is_empty() {
+        reconcile::write(&home, &m.name, &rec, &edits, false)?;
+    }
+    // The spec just changed, so everything downstream reads it again.
+    let ft = load_fleet(&home)?;
+    let m = machine::resolve(&ft, None)?;
+    let gc = manifest::effective_git(&ft.git, &m.git);
+    let ignore = manifest::effective_ignore(&home, &ft.ignore, &m)?;
+    let trust = manifest::effective_trust(&home, &ft.brew.trust, &m)?;
+    let vars = manifest::effective_vars(&ft.vars, &m);
+    let r = plan::run_install(&home, &m, &vars, &trust, false, false, verbose)?;
+
+    // The converge can change what a removal frees. Anything the user was not
+    // shown needs their yes, as in `prune`.
+    let mut later = settle::later(&qs, &answers);
+    let mut next = plan::run_prune_keeping(&home, &m, &ignore, &trust, &later)?;
+    let changes = next.changes_from(&shown);
+    if !changes.added.is_empty() && !json {
+        println!("\n{}", ui::bold("The converge changed what pruning does:"));
+        for (list, item) in &changes.added {
+            println!("  + {}", item_action(list, item, &names));
+        }
+        if !yes && !prompt_no("prune these too?") {
+            later.extend(
+                changes
+                    .added
+                    .iter()
+                    .filter(|(l, _)| !plan::PrunePlan::CONSEQUENCES.contains(l))
+                    .cloned(),
+            );
+            next = plan::run_prune_keeping(&home, &m, &ignore, &trust, &later)?;
+        }
+    }
+    let outcome = if next.is_empty() {
+        None
+    } else {
+        Some(plan::commit_prune(&home, &m, &next, &ignore, &trust)?)
+    };
+    let failed: Vec<String> = outcome.as_ref().map(|o| o.failed.clone()).unwrap_or_default();
+    let demoted = next
+        .demote
+        .iter()
+        .filter(|(pm, n)| !failed.contains(&format!("{pm} {n}")))
+        .count();
+    let removed = next.len() - failed.len() - demoted;
+    let reboot = r.reboot || outcome.as_ref().is_some_and(|o| o.reboot);
+    let msg = format!(
+        "settle {}: +{} -{} later:{}",
+        m.name,
+        adding.len(),
+        removed,
+        deferring.len()
+    );
+
+    if json {
+        let mut doc = settle_json(&m.name, &qs, &answers, &pre, &rec, &next);
+        doc["dry_run"] = serde_json::json!(false);
+        doc["applied"] = serde_json::json!(true);
+        doc["install"] = serde_json::json!({
+            "packages": r.packages, "changed": r.steps_changed, "total": r.steps_total,
+            "repo_files_written": r.repo_files, "failed": r.failed, "skipped": r.skipped,
+            "unrevertible": r.unrevertible.iter()
+                .map(|(label, why)| format!("{label} — {why}"))
+                .collect::<Vec<_>>(),
+        });
+        doc["removed"] = serde_json::json!(removed);
+        doc["failed"] = serde_json::json!(failed);
+        doc["reboot"] = serde_json::json!(reboot);
+        println!("{doc}");
+        after_repo_change(&home, &gc, &msg);
+        return Ok(());
+    }
+
+    let mut said = vec![
+        format!("{} added to the spec", adding.len()),
+        format!("{removed} removed"),
+    ];
+    if demoted > 0 {
+        said.push(format!("{demoted} kept and marked as dependencies"));
+    }
+    if !deferring.is_empty() {
+        said.push(format!("{} left for later", deferring.len()));
+    }
+    println!("{} settle {}: {}", ui::green(ui::g_ok()), m.name, said.join(", "));
+    let ran = if r.steps_ran > 0 {
+        format!(", {} ran (no drift-check)", r.steps_ran)
+    } else {
+        String::new()
+    };
+    println!(
+        "  converged: {} package(s) declared, {} config step(s) applied, {} changed{ran}{}",
+        r.packages,
+        r.steps_total,
+        r.steps_changed,
+        repo_files_clause(&r.repo_files, false)
+    );
+    print_failed_providers(&r.failed);
+    print_unrevertible(&r.unrevertible, undo_cannot(false));
+    if !failed.is_empty() {
+        println!(
+            "  {} {} item(s) could NOT be removed and are still here:",
+            ui::yellow(ui::g_warn()),
+            failed.len()
+        );
+        for f in &failed {
+            println!("      {f}");
+        }
+    }
+    if reboot {
+        println!("  ! reboot required (rpm-ostree staged a deployment)");
+    }
+    if !deferring.is_empty() {
+        println!(
+            "  left for later: {} — drift still lists them, and the next settle asks again.",
+            deferring
+                .iter()
+                .map(|q| item_label(q.list, &q.item, &names))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    after_repo_change(&home, &gc, &msg);
+    Ok(())
+}
+
+/// The plan `settle` confirms: what joins the spec, what goes, what is left for
+/// later, and what `undo` will not bring back.
+fn print_settle_plan(
+    machine: &str,
+    adding: &[&settle::Question],
+    deferring: &[&settle::Question],
+    shown: &plan::PrunePlan,
+    rec: &reconcile::ReconcilePlan,
+    names: &BTreeMap<String, String>,
+    nothing: bool,
+) {
+    println!("\n{}", ui::bold(&format!("settle {machine}")));
+    if !adding.is_empty() {
+        println!("{}", ui::bold("add to the spec"));
+        for q in adding {
+            if let Some(d) = &q.declare {
+                println!(
+                    "  {} {}  {}",
+                    ui::green("+"),
+                    d.entry(rec),
+                    ui::dim(&format!("{} {}", ui::g_arrow(), d.target(rec)))
+                );
+            }
+        }
+    }
+    if !shown.is_empty() || !shown.residue_edited.is_empty() || !shown.unremovable.is_empty() {
+        println!("{}", ui::bold("remove"));
+        print_prune_preview(shown, names, false);
+    }
+    if !deferring.is_empty() {
+        println!("{}", ui::bold("left for later"));
+        for q in deferring {
+            println!("  {} {}", ui::dim("·"), item_label(q.list, &q.item, names));
+        }
+    }
+    if nothing {
+        println!("{}", ui::dim("nothing to add or remove — this converges as `temper install` does."));
+    } else {
+        println!(
+            "{}",
+            ui::dim("then it converges the machine as `temper install` does: missing packages, config.")
+        );
+    }
+    if !shown.is_empty() {
+        println!(
+            "{}",
+            ui::yellow(&format!(
+                "{} `temper undo` reverts the spec edits and what the converge installs — not the removals.",
+                ui::g_warn()
+            ))
+        );
+    }
+    if !shown.unavailable.is_empty() {
+        println!(
+            "{}",
+            ui::yellow(&format!(
+                "could not ask {} what is installed — nothing it holds is asked about or removed.",
+                shown.unavailable.join(", ")
+            ))
+        );
+    }
+}
+
+/// `settle --json`: the questions with their answers, and the plan.
+fn settle_json(
+    machine: &str,
+    qs: &[settle::Question],
+    answers: &[settle::Answer],
+    pre: &[Option<settle::Answer>],
+    rec: &reconcile::ReconcilePlan,
+    plan: &plan::PrunePlan,
+) -> serde_json::Value {
+    let questions: Vec<_> = qs
+        .iter()
+        .zip(answers)
+        .zip(pre)
+        .map(|((q, a), p)| {
+            serde_json::json!({
+                "item": plan::PrunePlan::name(q.list, &q.item),
+                "list": q.list,
+                "answer": a.as_str(),
+                // Unanswered means "no" by default — said, so a preview is not
+                // read as a set of choices someone made.
+                "answered": p.is_some(),
+                "declare": q.declare.as_ref().map(|d| d.target(rec)),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "machine": machine,
+        "questions": questions,
+        "prune": plan.to_json(machine, false),
+    })
+}
+
+/// One extra's question. Enter is "no"; anything unrecognised asks again rather
+/// than guessing, because one of the answers removes something.
+fn prompt_settle(q: &settle::Question, names: &BTreeMap<String, String>) -> settle::Answer {
+    println!(
+        "\n  {} {}",
+        ui::bold(&item_label(q.list, &q.item, names)),
+        ui::dim("— on this machine, not in the spec")
+    );
+    if q.list == "demote" {
+        println!(
+            "    {}",
+            ui::dim("something installed still needs it, so no keeps it as a dependency")
+        );
+    }
+    if q.declare.is_none() {
+        println!(
+            "    {}",
+            ui::dim(&format!("it cannot be added here: {}", settle::why_not_declarable(q)))
+        );
+    }
+    loop {
+        if q.declare.is_some() {
+            print!(
+                "    keep it? [y] yes, add it to the spec · [N] no, {} · [l] decide later ",
+                q.no_does()
+            );
+        } else {
+            print!("    keep it? [N] no, {} · [l] decide later ", q.no_does());
+        }
+        match read_reply().as_str() {
+            "" | "n" | "no" => return settle::Answer::Remove,
+            "l" | "later" => return settle::Answer::Later,
+            "y" | "yes" if q.declare.is_some() => return settle::Answer::Add,
+            _ => {
+                let choices = if q.declare.is_some() { "y, n or l" } else { "n or l" };
+                println!("    answer {choices}");
+            }
+        }
     }
 }
 
@@ -2379,68 +2817,42 @@ fn cmd_reconcile(
     // The package half needs somewhere to write; without a `brewfile` it is
     // skipped (say so — silence would read as "no package drift") and only the
     // tap-trust and desktop halves run.
-    let bf_path = plan.brewfile_rel.as_ref().map(|r| home.join(r));
-    let original = match &bf_path {
-        // A declared Brewfile that doesn't exist yet is the seed case — treat it
-        // as empty, same as the planner does.
-        Some(p) => std::fs::read_to_string(p).unwrap_or_default(),
-        None => {
-            if !json {
-                println!(
-                    "{}",
-                    ui::dim(
-                        "note: this machine declares no `brewfile`, so package reconcile is \
-                         skipped — declare one to absorb packages here."
-                    )
-                );
-            }
-            String::new()
-        }
-    };
+    if plan.brewfile_rel.is_none() && !json {
+        println!(
+            "{}",
+            ui::dim(
+                "note: this machine declares no `brewfile`, so package reconcile is \
+                 skipped — declare one to absorb packages here."
+            )
+        );
+    }
 
     // What gets absorbed. `--current-state-wins` answers every one of these
     // with "the machine", skipping the prompts; the final confirm still stands.
-    let mut chosen_drops: Vec<String> = Vec::new();
-    let mut chosen_adds: Vec<String> = Vec::new();
-    // (ignore list, value) — every manager can be silenced now, not just flatpak.
-    let mut chosen_ignores: Vec<(String, String)> = Vec::new();
-    let mut chosen_trust_adds: Vec<String> = Vec::new();
-    let mut chosen_trust_drops: Vec<String> = Vec::new();
-    let mut chosen_tap_ignores: Vec<String> = Vec::new();
-    let mut chosen_dconf: Vec<(usize, Vec<dconf::KeyDiff>)> = Vec::new();
-    let mut chosen_gext: Vec<String> = Vec::new();
-    let mut chosen_gext_drops: Vec<String> = Vec::new();
-    let mut chosen_gext_flips: Vec<(String, bool)> = Vec::new();
-    let mut chosen_package_drops: Vec<String> = Vec::new();
-    let mut chosen_remote_adds: Vec<String> = Vec::new();
-    let mut chosen_remote_drops: Vec<String> = Vec::new();
-    let mut chosen_rpm_adds: Vec<String> = Vec::new();
-    let mut chosen_rpm_drops: Vec<String> = Vec::new();
-    let mut chosen_system_adds: Vec<(syspkg::SysPm, String)> = Vec::new();
-    let mut chosen_system_drops: Vec<(syspkg::SysPm, String)> = Vec::new();
+    let mut e = reconcile::Edits::default();
 
     if csw {
         // Machine-scope only. `[ignore]` routing is a judgement, not a state, so
         // an extra is ADDED rather than ignored; tap-trust is fleet-scope and
         // needs --include-trust (and is reported below either way).
-        chosen_drops = plan.drops.clone();
-        chosen_adds = plan.adds.iter().map(|a| a.token.clone()).collect();
+        e.drops = plan.drops.clone();
+        e.adds = plan.adds.iter().map(|a| a.token.clone()).collect();
         // Machine-scoped, so `--csw` takes both directions: they land in this
         // machine's own `extensions`, never in a shared bundle. See the note
         // above on why the tap-trust "never drop automatically" rule does not
         // transfer here.
-        chosen_gext = plan.gext_adds.clone();
-        chosen_gext_drops = plan.gext_drops.clone();
-        chosen_gext_flips = plan.gext_enable_flips.clone();
-        chosen_package_drops = plan.package_drops.clone();
-        chosen_remote_adds = plan.remote_adds.clone();
-        chosen_remote_drops = plan.remote_drops.clone();
-        chosen_rpm_adds = plan.rpm_adds.clone();
-        chosen_rpm_drops = plan.rpm_drops.clone();
-        chosen_system_adds = plan.system_adds.clone();
-        chosen_system_drops = plan.system_drops.clone();
-        chosen_trust_adds = plan.trust_adds.clone();
-        chosen_trust_drops = plan.trust_drops.clone();
+        e.gext = plan.gext_adds.clone();
+        e.gext_drops = plan.gext_drops.clone();
+        e.gext_flips = plan.gext_enable_flips.clone();
+        e.package_drops = plan.package_drops.clone();
+        e.remote_adds = plan.remote_adds.clone();
+        e.remote_drops = plan.remote_drops.clone();
+        e.rpm_adds = plan.rpm_adds.clone();
+        e.rpm_drops = plan.rpm_drops.clone();
+        e.system_adds = plan.system_adds.clone();
+        e.system_drops = plan.system_drops.clone();
+        e.trust_adds = plan.trust_adds.clone();
+        e.trust_drops = plan.trust_drops.clone();
         for (i, dp) in plan.dconf.iter().enumerate() {
             let all: Vec<dconf::KeyDiff> = dp
                 .sections
@@ -2448,7 +2860,7 @@ fn cmd_reconcile(
                 .flat_map(|(_, ds)| ds.iter().cloned())
                 .collect();
             if !all.is_empty() {
-                chosen_dconf.push((i, all));
+                e.dconf.push((i, all));
             }
         }
     } else {
@@ -2460,7 +2872,7 @@ fn cmd_reconcile(
             );
             for line in &plan.drops {
                 if !prompt_yes(&format!("  keep `{}` in the Brewfile?", line.trim())) {
-                    chosen_drops.push(line.clone());
+                    e.drops.push(line.clone());
                 }
             }
         }
@@ -2470,8 +2882,8 @@ fn cmd_reconcile(
             println!("\n{}", ui::bold("Installed but not in the spec:"));
             for a in &plan.adds {
                 match prompt_add(&a.token, true) {
-                    AddChoice::Add => chosen_adds.push(a.token.clone()),
-                    AddChoice::Ignore => chosen_ignores
+                    AddChoice::Add => e.adds.push(a.token.clone()),
+                    AddChoice::Ignore => e.ignores
                         .push((a.ignore_key.to_string(), a.ignore_value.clone())),
                     AddChoice::Skip => {}
                 }
@@ -2487,7 +2899,7 @@ fn cmd_reconcile(
             );
             for tap in &plan.trust_drops {
                 if !prompt_yes(&format!("  keep `{tap}` in [brew].trust?")) {
-                    chosen_trust_drops.push(tap.clone());
+                    e.trust_drops.push(tap.clone());
                 }
             }
         }
@@ -2498,8 +2910,8 @@ fn cmd_reconcile(
             println!("\n{}", ui::bold("Trusted but not in [brew].trust:"));
             for tap in &plan.trust_adds {
                 match prompt_add(tap, true) {
-                    AddChoice::Add => chosen_trust_adds.push(tap.clone()),
-                    AddChoice::Ignore => chosen_tap_ignores.push(tap.clone()),
+                    AddChoice::Add => e.trust_adds.push(tap.clone()),
+                    AddChoice::Ignore => e.tap_ignores.push(tap.clone()),
                     AddChoice::Skip => {}
                 }
             }
@@ -2512,7 +2924,7 @@ fn cmd_reconcile(
             );
             for token in &plan.remote_drops {
                 if !prompt_yes(&format!("  keep `{token}` in [[machine]].flatpak_remotes?")) {
-                    chosen_remote_drops.push(token.clone());
+                    e.remote_drops.push(token.clone());
                 }
             }
         }
@@ -2536,7 +2948,7 @@ fn cmd_reconcile(
                             .find(|(n, u)| n == name && !u.trim().is_empty())
                         {
                             Some((_, url)) => {
-                                chosen_remote_adds.push(format!("{name} {url}"))
+                                e.remote_adds.push(format!("{name} {url}"))
                             }
                             None => println!(
                                 "  {} could not read {name}'s url — not absorbed",
@@ -2545,7 +2957,7 @@ fn cmd_reconcile(
                         }
                     }
                     AddChoice::Ignore => {
-                        chosen_ignores.push(("flatpak_remote".to_string(), name.clone()))
+                        e.ignores.push(("flatpak_remote".to_string(), name.clone()))
                     }
                     AddChoice::Skip => {}
                 }
@@ -2558,7 +2970,7 @@ fn cmd_reconcile(
             );
             for pkg in &plan.rpm_drops {
                 if !prompt_yes(&format!("  keep `{pkg}` in [[machine]].rpm_ostree?")) {
-                    chosen_rpm_drops.push(pkg.clone());
+                    e.rpm_drops.push(pkg.clone());
                 }
             }
         }
@@ -2566,9 +2978,9 @@ fn cmd_reconcile(
             println!("\n{}", ui::bold("Layered rpms not in the spec:"));
             for pkg in &plan.rpm_adds {
                 match prompt_add(pkg, true) {
-                    AddChoice::Add => chosen_rpm_adds.push(pkg.clone()),
+                    AddChoice::Add => e.rpm_adds.push(pkg.clone()),
                     AddChoice::Ignore => {
-                        chosen_ignores.push(("rpm_ostree".to_string(), pkg.clone()))
+                        e.ignores.push(("rpm_ostree".to_string(), pkg.clone()))
                     }
                     AddChoice::Skip => {}
                 }
@@ -2584,7 +2996,7 @@ fn cmd_reconcile(
             );
             for (pm, pkg) in &plan.system_drops {
                 if !prompt_yes(&format!("  keep `{pkg}` in [[machine]].{}?", pm.name())) {
-                    chosen_system_drops.push((*pm, pkg.clone()));
+                    e.system_drops.push((*pm, pkg.clone()));
                 }
             }
         }
@@ -2595,9 +3007,9 @@ fn cmd_reconcile(
             );
             for (pm, pkg) in &plan.system_adds {
                 match prompt_add(&format!("{} {pkg}", pm.name()), true) {
-                    AddChoice::Add => chosen_system_adds.push((*pm, pkg.clone())),
+                    AddChoice::Add => e.system_adds.push((*pm, pkg.clone())),
                     AddChoice::Ignore => {
-                        chosen_ignores.push((pm.name().to_string(), pkg.clone()))
+                        e.ignores.push((pm.name().to_string(), pkg.clone()))
                     }
                     AddChoice::Skip => {}
                 }
@@ -2613,7 +3025,7 @@ fn cmd_reconcile(
             );
             for token in &plan.package_drops {
                 if !prompt_yes(&format!("  keep `{token}` in [[machine]].packages?")) {
-                    chosen_package_drops.push(token.clone());
+                    e.package_drops.push(token.clone());
                 }
             }
         }
@@ -2630,7 +3042,7 @@ fn cmd_reconcile(
             );
             for uuid in &plan.gext_drops {
                 if !prompt_yes(&format!("  keep `{uuid}` in [[machine]].extensions?")) {
-                    chosen_gext_drops.push(uuid.clone());
+                    e.gext_drops.push(uuid.clone());
                 }
             }
         }
@@ -2650,7 +3062,7 @@ fn cmd_reconcile(
                 if prompt_yes(&format!(
                     "  `{uuid}` is {is}, the spec says {says} — record {is}?"
                 )) {
-                    chosen_gext_flips.push((uuid.clone(), *enabled));
+                    e.gext_flips.push((uuid.clone(), *enabled));
                 }
             }
         }
@@ -2670,8 +3082,8 @@ fn cmd_reconcile(
             );
             for uuid in &plan.gext_adds {
                 match prompt_add(uuid, true) {
-                    AddChoice::Add => chosen_gext.push(uuid.clone()),
-                    AddChoice::Ignore => chosen_ignores
+                    AddChoice::Add => e.gext.push(uuid.clone()),
+                    AddChoice::Ignore => e.ignores
                         .push(("gnome_extensions".to_string(), uuid.clone())),
                     AddChoice::Skip => {}
                 }
@@ -2734,7 +3146,7 @@ fn cmd_reconcile(
                 }
             }
             if !picked.is_empty() {
-                chosen_dconf.push((i, picked));
+                e.dconf.push((i, picked));
             }
         }
     }
@@ -2755,22 +3167,7 @@ fn cmd_reconcile(
         );
     };
 
-    if chosen_drops.is_empty()
-        && chosen_adds.is_empty()
-        && chosen_ignores.is_empty()
-        && chosen_trust_adds.is_empty()
-        && chosen_trust_drops.is_empty()
-        && chosen_tap_ignores.is_empty()
-        && chosen_dconf.is_empty()
-        && chosen_gext.is_empty()
-        && chosen_gext_drops.is_empty()
-        && chosen_package_drops.is_empty()
-        && chosen_rpm_adds.is_empty()
-        && chosen_rpm_drops.is_empty()
-        && chosen_system_adds.is_empty()
-        && chosen_system_drops.is_empty()
-        && chosen_remote_adds.is_empty()
-        && chosen_remote_drops.is_empty()
+    if e.is_empty()
     {
         if json {
             emit(serde_json::json!({
@@ -2790,7 +3187,7 @@ fn cmd_reconcile(
         // Preview.
         let bf_label = plan.brewfile_rel.clone().unwrap_or_default();
         println!("\n{}", ui::bold("Proposed changes"));
-        for t in &chosen_adds {
+        for t in &e.adds {
             println!(
                 "  {} {}  {}",
                 ui::green("+"),
@@ -2798,7 +3195,7 @@ fn cmd_reconcile(
                 ui::dim(&format!("{} {bf_label}", ui::g_arrow()))
             );
         }
-        for d in &chosen_drops {
+        for d in &e.drops {
             println!(
                 "  {} {}  {}",
                 ui::red("-"),
@@ -2806,7 +3203,7 @@ fn cmd_reconcile(
                 ui::dim(&format!("{} {bf_label}", ui::g_arrow()))
             );
         }
-        for (list, value) in &chosen_ignores {
+        for (list, value) in &e.ignores {
             println!(
                 "  {} {} {}  {}",
                 ui::yellow("~"),
@@ -2818,7 +3215,7 @@ fn cmd_reconcile(
                 ))
             );
         }
-        for tap in &chosen_trust_adds {
+        for tap in &e.trust_adds {
             println!(
                 "  {} trust {}  {}",
                 ui::green("+"),
@@ -2826,7 +3223,7 @@ fn cmd_reconcile(
                 ui::dim(&format!("{} [brew].trust in temper.toml", ui::g_arrow()))
             );
         }
-        for tap in &chosen_trust_drops {
+        for tap in &e.trust_drops {
             println!(
                 "  {} trust {}  {}",
                 ui::red("-"),
@@ -2834,7 +3231,7 @@ fn cmd_reconcile(
                 ui::dim(&format!("{} [brew].trust in temper.toml", ui::g_arrow()))
             );
         }
-        for tap in &chosen_tap_ignores {
+        for tap in &e.tap_ignores {
             println!(
                 "  {} trust {}  {}",
                 ui::yellow("~"),
@@ -2842,7 +3239,7 @@ fn cmd_reconcile(
                 ui::dim(&format!("{} [ignore].tap in temper.toml", ui::g_arrow()))
             );
         }
-        for uuid in &chosen_gext {
+        for uuid in &e.gext {
             println!(
                 "  {} extension {}  {}",
                 ui::green("+"),
@@ -2850,7 +3247,7 @@ fn cmd_reconcile(
                 ui::dim(&format!("{} [[machine]].extensions in temper.toml", ui::g_arrow()))
             );
         }
-        for t in &chosen_remote_adds {
+        for t in &e.remote_adds {
             println!(
                 "  {} remote {}  {}",
                 ui::green("+"),
@@ -2858,7 +3255,7 @@ fn cmd_reconcile(
                 ui::dim(&format!("{} [[machine]].flatpak_remotes", ui::g_arrow()))
             );
         }
-        for t in &chosen_remote_drops {
+        for t in &e.remote_drops {
             println!(
                 "  {} remote {}  {}",
                 ui::red("-"),
@@ -2866,7 +3263,7 @@ fn cmd_reconcile(
                 ui::dim(&format!("{} [[machine]].flatpak_remotes", ui::g_arrow()))
             );
         }
-        for pkg in &chosen_rpm_adds {
+        for pkg in &e.rpm_adds {
             println!(
                 "  {} rpm-ostree {}  {}",
                 ui::green("+"),
@@ -2874,7 +3271,7 @@ fn cmd_reconcile(
                 ui::dim(&format!("{} [[machine]].rpm_ostree in temper.toml", ui::g_arrow()))
             );
         }
-        for pkg in &chosen_rpm_drops {
+        for pkg in &e.rpm_drops {
             println!(
                 "  {} rpm-ostree {}  {}",
                 ui::red("-"),
@@ -2882,7 +3279,7 @@ fn cmd_reconcile(
                 ui::dim(&format!("{} [[machine]].rpm_ostree in temper.toml", ui::g_arrow()))
             );
         }
-        for (pm, pkg) in &chosen_system_adds {
+        for (pm, pkg) in &e.system_adds {
             println!(
                 "  {} {} {}  {}",
                 ui::green("+"),
@@ -2891,7 +3288,7 @@ fn cmd_reconcile(
                 ui::dim(&format!("{} [[machine]].{} in temper.toml", ui::g_arrow(), pm.name()))
             );
         }
-        for (pm, pkg) in &chosen_system_drops {
+        for (pm, pkg) in &e.system_drops {
             println!(
                 "  {} {} {}  {}",
                 ui::red("-"),
@@ -2900,7 +3297,7 @@ fn cmd_reconcile(
                 ui::dim(&format!("{} [[machine]].{} in temper.toml", ui::g_arrow(), pm.name()))
             );
         }
-        for token in &chosen_package_drops {
+        for token in &e.package_drops {
             println!(
                 "  {} {}  {}",
                 ui::red("-"),
@@ -2908,7 +3305,7 @@ fn cmd_reconcile(
                 ui::dim(&format!("{} [[machine]].packages in temper.toml", ui::g_arrow()))
             );
         }
-        for (uuid, enabled) in &chosen_gext_flips {
+        for (uuid, enabled) in &e.gext_flips {
             println!(
                 "  {} extension {} enabled={}  {}",
                 ui::green("+"),
@@ -2917,7 +3314,7 @@ fn cmd_reconcile(
                 ui::dim(&format!("{} [[machine]].gnome_extensions in temper.toml", ui::g_arrow()))
             );
         }
-        for uuid in &chosen_gext_drops {
+        for uuid in &e.gext_drops {
             println!(
                 "  {} extension {}  {}",
                 ui::red("-"),
@@ -2929,7 +3326,7 @@ fn cmd_reconcile(
         // to see: `--csw` removing thirty keys under one extension looked
         // identical to thirty unrelated lines. Small sections still list every
         // key; larger ones collapse to counts so a big removal is legible.
-        for (i, picked) in &chosen_dconf {
+        for (i, picked) in &e.dconf {
             let dp = &plan.dconf[*i];
             for (section, keys) in dconf::group_by_section(picked) {
                 let label = if section.is_empty() { "/" } else { &section };
@@ -2980,127 +3377,23 @@ fn cmd_reconcile(
         return Ok(());
     }
 
-    // Write the Brewfile + [ignore] edits THROUGH the journal, so `temper undo`
-    // can revert a reconcile (it edits real folder files, so it's journalable).
-    let mut jrnl = journal::Journal::begin();
-    // Absorb adds/drops, then canonically re-sort so new entries land in their
-    // group (taps → brews → casks → mas …) instead of tacked onto the end.
-    if let Some(bf_path) = &bf_path {
-        let new_bf = reconcile::sort_brewfile(&reconcile::brewfile_with_adds(
-            &reconcile::brewfile_without(&original, &chosen_drops),
-            &chosen_adds,
-        ));
-        if new_bf != original {
-            jrnl.record_write(bf_path, Some(original.as_bytes()), new_bf.as_bytes())?;
-            std::fs::write(bf_path, &new_bf)
-                .map_err(|e| anyhow::anyhow!("writing {}: {e}", bf_path.display()))?;
-        }
-    }
-    // Snapshot files: absorb each accepted key (set to the live value, or drop
-    // it). Journaled like every other folder write, so `undo` reverts it.
-    for (i, picked) in &chosen_dconf {
-        let dp = &plan.dconf[*i];
-        let p = home.join(&dp.file_rel);
-        let before = std::fs::read_to_string(&p)
-            .map_err(|e| anyhow::anyhow!("reading {}: {e}", p.display()))?;
-        let after = dconf::absorbed(&before, picked);
-        if after != before {
-            jrnl.record_write(&p, Some(before.as_bytes()), after.as_bytes())?;
-            std::fs::write(&p, &after)
-                .map_err(|e| anyhow::anyhow!("writing {}: {e}", p.display()))?;
-        }
-    }
-    // temper.toml edits (comment-preserving): [ignore].flatpak absorbs, plus the
-    // tap-trust reconcile — [brew].trust add/drop and [ignore].tap absorb.
-    let tt_edits = !chosen_ignores.is_empty()
-        || !chosen_trust_adds.is_empty()
-        || !chosen_trust_drops.is_empty()
-        || !chosen_tap_ignores.is_empty()
-        || !chosen_gext.is_empty()
-        || !chosen_gext_drops.is_empty()
-        || !chosen_gext_flips.is_empty()
-        || !chosen_package_drops.is_empty()
-        || !chosen_rpm_adds.is_empty()
-        || !chosen_rpm_drops.is_empty()
-        || !chosen_system_adds.is_empty()
-        || !chosen_system_drops.is_empty()
-        || !chosen_remote_adds.is_empty()
-        || !chosen_remote_drops.is_empty();
-    if tt_edits {
-        let tt_path = home.join("temper.toml");
-        let before_tt = std::fs::read_to_string(&tt_path)?;
-        let mut tt = before_tt.clone();
-        for (list, value) in &chosen_ignores {
-            tt = reconcile::append_machine_ignore(&tt, &m.name, list, value)?;
-        }
-        for tap in &chosen_trust_adds {
-            // Machine scope by default. `--include-trust` is the explicit,
-            // reported opt-in that ALSO records it for the whole fleet.
-            tt = reconcile::append_machine_trust(&tt, &m.name, tap)?;
-            if include_trust {
-                tt = reconcile::append_trust(&tt, tap)?;
-            }
-        }
-        for tap in &chosen_trust_drops {
-            tt = reconcile::remove_machine_trust(&tt, &m.name, tap)?;
-        }
-        for tap in &chosen_tap_ignores {
-            tt = reconcile::append_machine_ignore(&tt, &m.name, "tap", tap)?;
-        }
-        for uuid in &chosen_gext {
-            tt = reconcile::append_machine_extension(&tt, &m.name, uuid)?;
-        }
-        for uuid in &chosen_gext_drops {
-            tt = reconcile::remove_machine_extension(&tt, &m.name, uuid)?;
-        }
-        for (uuid, enabled) in &chosen_gext_flips {
-            tt = reconcile::set_machine_extension_enabled(&tt, &m.name, uuid, *enabled)?;
-        }
-        for token in &chosen_package_drops {
-            tt = reconcile::remove_machine_package(&tt, &m.name, token)?;
-        }
-        for pkg in &chosen_rpm_adds {
-            tt = reconcile::append_machine_rpm(&tt, &m.name, pkg)?;
-        }
-        for t in &chosen_remote_adds {
-            tt = reconcile::append_machine_remote(&tt, &m.name, t)?;
-        }
-        for t in &chosen_remote_drops {
-            tt = reconcile::remove_machine_remote(&tt, &m.name, t)?;
-        }
-        for pkg in &chosen_rpm_drops {
-            tt = reconcile::remove_machine_rpm(&tt, &m.name, pkg)?;
-        }
-        for (pm, pkg) in &chosen_system_adds {
-            tt = reconcile::append_machine_system(&tt, &m.name, *pm, pkg)?;
-        }
-        for (pm, pkg) in &chosen_system_drops {
-            tt = reconcile::remove_machine_system(&tt, &m.name, *pm, pkg)?;
-        }
-        // Stamp the temper that wrote this file, so a skew is later distinguishable
-        // from a genuine parse error (monotonic — never lowers a newer stamp).
-        tt = manifest::stamp_version(&tt)?;
-        if tt != before_tt {
-            jrnl.record_write(&tt_path, Some(before_tt.as_bytes()), tt.as_bytes())?;
-            std::fs::write(&tt_path, tt)?;
-        }
-    }
-    jrnl.commit()?;
-    let keys: usize = chosen_dconf.iter().map(|(_, p)| p.len()).sum();
-    let added = chosen_adds.len()
-        + chosen_trust_adds.len()
-        + chosen_gext.len()
-        + chosen_rpm_adds.len()
-        + chosen_system_adds.len()
-        + chosen_gext_flips.len();
-    let dropped = chosen_drops.len()
-        + chosen_trust_drops.len()
-        + chosen_gext_drops.len()
-        + chosen_package_drops.len()
-        + chosen_rpm_drops.len()
-        + chosen_system_drops.len()
-        + chosen_remote_drops.len();
-    let ignored = chosen_ignores.len() + chosen_tap_ignores.len();
+    // Through the journal, so `temper undo` reverts a reconcile like any run.
+    reconcile::write(&home, &m.name, &plan, &e, include_trust)?;
+    let keys: usize = e.dconf.iter().map(|(_, p)| p.len()).sum();
+    let added = e.adds.len()
+        + e.trust_adds.len()
+        + e.gext.len()
+        + e.rpm_adds.len()
+        + e.system_adds.len()
+        + e.gext_flips.len();
+    let dropped = e.drops.len()
+        + e.trust_drops.len()
+        + e.gext_drops.len()
+        + e.package_drops.len()
+        + e.rpm_drops.len()
+        + e.system_drops.len()
+        + e.remote_drops.len();
+    let ignored = e.ignores.len() + e.tap_ignores.len();
     if json {
         // Only reachable via --current-state-wins --yes (nothing prompted).
         emit(serde_json::json!({

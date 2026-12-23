@@ -14,6 +14,7 @@ requires no particular host, client or layout, just a manifest it can find.
 
 ```sh
 temper drift      # what's out of sync on this machine (read-only)
+temper settle     # decide each extra — keep, no, or later — then make the machine match
 temper install    # converge the machine to the spec
 temper undo       # revert the last run
 ```
@@ -40,6 +41,10 @@ contract, that folder is one application of it.
   marker-block, and root-owned `/etc` config primitives.
 - **Drift is first-class.** `temper drift` is read-only and tells you what's out
   of sync **and the exact command to fix it** — in both directions.
+- **The spec is an agreement.** Something installed by hand is an *extra* until
+  you decide on it. `temper settle` asks about each one — keep it (it joins this
+  machine's spec), no (it is removed), or decide later — then converges and
+  removes what nobody kept. So what you tried once and forgot does not stay.
 - **Two directions.** Converge the machine toward the spec, *or* absorb the
   machine's live state back into the spec (`temper reconcile`) — packages,
   tap-trust, *and* whole-desktop GNOME state, per key.
@@ -109,8 +114,8 @@ writes the `[[machine]]` block for you (name inferred from the hostname) and see
 it from what's actually installed.
 
 `drift` is the hub: its report ends with **Next steps** — the exact command for
-each way out of the drift (add the missing packages, remove the extras, absorb
-them into the spec, re-apply config, or undo). See **[WORKFLOWS.md](WORKFLOWS.md)**
+each way out of the drift (decide the extras with `settle`, add the missing
+packages, re-apply config, absorb into the spec, or undo). See **[WORKFLOWS.md](WORKFLOWS.md)**
 for the day-to-day loops, or run `temper --llm` for the whole guide in one blob.
 
 ## How it works

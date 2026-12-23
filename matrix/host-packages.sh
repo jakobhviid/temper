@@ -38,7 +38,7 @@ if [ "$PM" = none ]; then
   exit
 fi
 extras() { jq -r --arg k "$PM-extra" '[.items[] | select(.kind==$k and .ok==false) | .target] | sort | join(",")' /tmp/d.json; }
-free() { for c in bc zip lsof patch cpio; do has "$c" || { echo "$c"; return; }; done; }
+free() { for c in bc zip lsof patch cpio ed rsync; do has "$c" || { echo "$c"; return; }; done; }
 
 # 0. an orphan from before temper: installed as nobody's dependency. A plain
 #    autoremove would take it; nothing temper does may.
@@ -91,11 +91,26 @@ mine "$lib" && marked=yes || marked=no
 $T undo </dev/null >/tmp/u2.out 2>&1
 { has "$lib" && ! mine "$lib"; } && unmarked=yes || unmarked=no
 
+# 8. settle: three hand installs — one kept (declared on the machine), one left
+#    for later (installed, undeclared), one not agreed (removed). The orphan from
+#    before is not an extra and stays. One undo reverts the spec edit.
+keep=$(free); hand "$keep"; later=$(free); hand "$later"; drop=$(free); hand "$drop"
+$T --json settle --yes --add "$keep" --later "$later" >/tmp/s.json 2>/tmp/s.err; settle=$?
+[ "$(jq -r '.applied' /tmp/s.json)" = true ] || settle="NOT_APPLIED"
+{ has "$keep" && grep -q "\"$keep\"" "$TEMPER_DIR/temper.toml"; } && s_keep=yes || s_keep=no
+{ has "$later" && ! grep -q "\"$later\"" "$TEMPER_DIR/temper.toml"; } && s_later=yes || s_later=no
+has "$drop" && s_drop=no || s_drop=yes
+has "$stale" && stale3=kept || stale3=GONE
+$T undo </dev/null >/tmp/u3.out 2>&1
+grep -q "\"$keep\"" "$TEMPER_DIR/temper.toml" && s_undo=no || s_undo=yes
+
 case $PM in dnf) dnf -q repolist --disabled 2>/dev/null | grep -q '^vendor' && repo=seen || repo=unseen ;; *) [ -f /etc/yum.repos.d/vendor.repo ] && repo=WRITTEN || repo=n/a ;; esac
 
-echo "install=$install pkgs=$pkgs base=$base undo=$undone deps=$deps stale=$stale1/$stale2 prune_deps=$ndeps/$depsgone reinst=$reinstalled clean=$clean seen=$seen prune=$prune pruned=$pruned demoted=$demoted previewed=$previewed absorbed=$absorbed dep_drift=$dep_drift marked=$marked unmarked=$unmarked repo=$repo"
+echo "install=$install pkgs=$pkgs base=$base undo=$undone deps=$deps stale=$stale1/$stale2 prune_deps=$ndeps/$depsgone reinst=$reinstalled clean=$clean seen=$seen prune=$prune pruned=$pruned demoted=$demoted previewed=$previewed absorbed=$absorbed dep_drift=$dep_drift marked=$marked unmarked=$unmarked repo=$repo settle=$settle s_keep=$s_keep s_later=$s_later s_drop=$s_drop stale3=$stale3 s_undo=$s_undo"
 [ "$install" = 0 ] && [ "$pkgs" = yes ] && [ "$base" = ok ] && [ "$undone" = yes ] && [ "$deps" = freed ] && [ "$reinstalled" = yes ] \
   && [ "$stale1" = kept ] && [ "$stale2" = kept ] && [ "$depsgone" = yes ] \
   && [ "$clean" = "[]" ] && [ "$seen" = "[$(printf '%s\n%s\n' "$cand" "$lib" | sort | paste -sd,)]" ] && [ "$pruned" = yes ] \
   && [ "$demoted" = yes ] && [ "$previewed" = yes ] && [ "$absorbed" = yes ] && [ "$dep_drift" = yes ] && [ "$marked" = yes ] \
-  && [ "$unmarked" = yes ] && [ "$repo" != unseen ] && [ "$repo" != WRITTEN ]
+  && [ "$unmarked" = yes ] && [ "$repo" != unseen ] && [ "$repo" != WRITTEN ] \
+  && [ "$settle" = 0 ] && [ "$s_keep" = yes ] && [ "$s_later" = yes ] && [ "$s_drop" = yes ] \
+  && [ "$stale3" = kept ] && [ "$s_undo" = yes ]

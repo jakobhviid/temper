@@ -410,6 +410,22 @@ Ideas with a case behind them and no decision taken. Each names what it would
 fix, what it would cost, and what has to be answered before it could ship.
 Nothing here is scheduled, and nothing here is refused.
 
+### `settle` says how long something has been left for later
+
+**What it would fix.** "Later" is asked about again on every `settle`, which is
+the point, but the question looks the same the tenth time as the first. A trial
+that never ends is how bloat survives a tool built to remove it (Principle #14).
+
+**The suggestion.** Record, per machine and item, when it was first left for
+later, in the state directory beside the baseline, and say it at the question:
+`left for later 4 times since 2026-10-02`. Machine state, not folder content, so
+Principle #9 holds.
+
+**What has to be answered first.** Whether `prune --later` counts too (it is the
+same answer), when an entry is forgotten (the item is declared, removed, or
+ignored — all observable at the next run), and whether the count changes the
+default. It should not: the question stays a question.
+
 ### A way to declare a key *absent* — `setkey`'s missing delete
 
 **The defect that raised it.** `setkey` sets a key and can never unset one. Drop

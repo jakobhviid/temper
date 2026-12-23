@@ -57,7 +57,7 @@ pub struct DconfPlan {
 /// The computed reconcile plan: what could be added to / dropped from the
 /// machine's Brewfile, the fleet-level `[brew].trust` tap-trust drift, and the
 /// machine's dconf snapshots. The CLI turns each into a per-item prompt.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ReconcilePlan {
     /// The machine's Brewfile, relative to the temper-home. `None` when the
     /// machine declares none — there is nowhere to write an absorbed package, so
@@ -282,6 +282,176 @@ impl ReconcilePlan {
     }
 }
 
+/// What a reconcile (or a settle) chose to write into the spec, per list.
+///
+/// One struct for every candidate list, so both verbs write through the same
+/// code: the prompts differ, the edit to the folder must not.
+#[derive(Debug, Default, Clone)]
+pub struct Edits {
+    pub drops: Vec<String>,
+    pub adds: Vec<String>,
+    /// `(ignore list, value)` into this machine's `[machine.ignore]`.
+    pub ignores: Vec<(String, String)>,
+    pub trust_adds: Vec<String>,
+    pub trust_drops: Vec<String>,
+    pub tap_ignores: Vec<String>,
+    /// `(index into ReconcilePlan::dconf, the keys to absorb)`.
+    pub dconf: Vec<(usize, Vec<crate::dconf::KeyDiff>)>,
+    pub gext: Vec<String>,
+    pub gext_drops: Vec<String>,
+    pub gext_flips: Vec<(String, bool)>,
+    pub package_drops: Vec<String>,
+    pub remote_adds: Vec<String>,
+    pub remote_drops: Vec<String>,
+    pub rpm_adds: Vec<String>,
+    pub rpm_drops: Vec<String>,
+    pub system_adds: Vec<(crate::syspkg::SysPm, String)>,
+    pub system_drops: Vec<(crate::syspkg::SysPm, String)>,
+}
+
+impl Edits {
+    pub fn is_empty(&self) -> bool {
+        self.drops.is_empty()
+            && self.adds.is_empty()
+            && self.ignores.is_empty()
+            && self.trust_adds.is_empty()
+            && self.trust_drops.is_empty()
+            && self.tap_ignores.is_empty()
+            && self.dconf.is_empty()
+            && self.gext.is_empty()
+            && self.gext_drops.is_empty()
+            && self.gext_flips.is_empty()
+            && self.package_drops.is_empty()
+            && self.remote_adds.is_empty()
+            && self.remote_drops.is_empty()
+            && self.rpm_adds.is_empty()
+            && self.rpm_drops.is_empty()
+            && self.system_adds.is_empty()
+            && self.system_drops.is_empty()
+    }
+}
+
+/// Write `e` into the folder: the machine's Brewfile, its dconf snapshots and
+/// its `[[machine]]` block in `temper.toml` (comment-preserving), all through
+/// one journal, so `temper undo` reverts it. `include_trust` also records an
+/// absorbed tap in the fleet `[brew].trust`.
+pub fn write(
+    home: &Path,
+    machine: &str,
+    plan: &ReconcilePlan,
+    e: &Edits,
+    include_trust: bool,
+) -> Result<()> {
+    let mut jrnl = crate::journal::Journal::begin();
+    // Absorb adds/drops, then canonically re-sort so new entries land in their
+    // group (taps → brews → casks → mas …) instead of tacked onto the end.
+    if let Some(rel) = &plan.brewfile_rel {
+        let bf_path = &home.join(rel);
+        // A declared Brewfile that doesn't exist yet is the seed case — treat it
+        // as empty, same as the planner does.
+        let original = std::fs::read_to_string(bf_path).unwrap_or_default();
+        let new_bf = sort_brewfile(&brewfile_with_adds(
+            &brewfile_without(&original, &e.drops),
+            &e.adds,
+        ));
+        if new_bf != original {
+            jrnl.record_write(bf_path, Some(original.as_bytes()), new_bf.as_bytes())?;
+            std::fs::write(bf_path, &new_bf)
+                .map_err(|e| anyhow!("writing {}: {e}", bf_path.display()))?;
+        }
+    }
+    // Snapshot files: absorb each accepted key (set to the live value, or drop
+    // it). Journaled like every other folder write, so `undo` reverts it.
+    for (i, picked) in &e.dconf {
+        let dp = &plan.dconf[*i];
+        let p = home.join(&dp.file_rel);
+        let before = std::fs::read_to_string(&p)
+            .map_err(|e| anyhow!("reading {}: {e}", p.display()))?;
+        let after = crate::dconf::absorbed(&before, picked);
+        if after != before {
+            jrnl.record_write(&p, Some(before.as_bytes()), after.as_bytes())?;
+            std::fs::write(&p, &after)
+                .map_err(|e| anyhow!("writing {}: {e}", p.display()))?;
+        }
+    }
+    // temper.toml edits (comment-preserving): [ignore].flatpak absorbs, plus the
+    // tap-trust reconcile — [brew].trust add/drop and [ignore].tap absorb.
+    let tt_edits = !e.ignores.is_empty()
+        || !e.trust_adds.is_empty()
+        || !e.trust_drops.is_empty()
+        || !e.tap_ignores.is_empty()
+        || !e.gext.is_empty()
+        || !e.gext_drops.is_empty()
+        || !e.gext_flips.is_empty()
+        || !e.package_drops.is_empty()
+        || !e.rpm_adds.is_empty()
+        || !e.rpm_drops.is_empty()
+        || !e.system_adds.is_empty()
+        || !e.system_drops.is_empty()
+        || !e.remote_adds.is_empty()
+        || !e.remote_drops.is_empty();
+    if tt_edits {
+        let tt_path = home.join("temper.toml");
+        let before_tt = std::fs::read_to_string(&tt_path)?;
+        let mut tt = before_tt.clone();
+        for (list, value) in &e.ignores {
+            tt = append_machine_ignore(&tt, machine, list, value)?;
+        }
+        for tap in &e.trust_adds {
+            // Machine scope by default. `--include-trust` is the explicit,
+            // reported opt-in that ALSO records it for the whole fleet.
+            tt = append_machine_trust(&tt, machine, tap)?;
+            if include_trust {
+                tt = append_trust(&tt, tap)?;
+            }
+        }
+        for tap in &e.trust_drops {
+            tt = remove_machine_trust(&tt, machine, tap)?;
+        }
+        for tap in &e.tap_ignores {
+            tt = append_machine_ignore(&tt, machine, "tap", tap)?;
+        }
+        for uuid in &e.gext {
+            tt = append_machine_extension(&tt, machine, uuid)?;
+        }
+        for uuid in &e.gext_drops {
+            tt = remove_machine_extension(&tt, machine, uuid)?;
+        }
+        for (uuid, enabled) in &e.gext_flips {
+            tt = set_machine_extension_enabled(&tt, machine, uuid, *enabled)?;
+        }
+        for token in &e.package_drops {
+            tt = remove_machine_package(&tt, machine, token)?;
+        }
+        for pkg in &e.rpm_adds {
+            tt = append_machine_rpm(&tt, machine, pkg)?;
+        }
+        for t in &e.remote_adds {
+            tt = append_machine_remote(&tt, machine, t)?;
+        }
+        for t in &e.remote_drops {
+            tt = remove_machine_remote(&tt, machine, t)?;
+        }
+        for pkg in &e.rpm_drops {
+            tt = remove_machine_rpm(&tt, machine, pkg)?;
+        }
+        for (pm, pkg) in &e.system_adds {
+            tt = append_machine_system(&tt, machine, *pm, pkg)?;
+        }
+        for (pm, pkg) in &e.system_drops {
+            tt = remove_machine_system(&tt, machine, *pm, pkg)?;
+        }
+        // Stamp the temper that wrote this file, so a skew is later distinguishable
+        // from a genuine parse error (monotonic — never lowers a newer stamp).
+        tt = crate::manifest::stamp_version(&tt)?;
+        if tt != before_tt {
+            jrnl.record_write(&tt_path, Some(before_tt.as_bytes()), tt.as_bytes())?;
+            std::fs::write(&tt_path, tt)?;
+        }
+    }
+    jrnl.commit()
+}
+
 /// The Brewfile token (line) for a `(manager, name)` pair.
 pub fn token_for(manager: Manager, name: &str) -> String {
     format!("{} \"{}\"", manager.as_str(), name)
@@ -376,6 +546,36 @@ pub fn plan(
     brew_trust: &[String],
     seed: bool,
 ) -> Result<ReconcilePlan> {
+    plan_with(home, machine, ignore, brew_trust, seed, true)
+}
+
+/// The plan without its desktop half — for `settle`, which asks about extras
+/// and never about dconf keys, so it neither reads the snapshots nor prints
+/// notes about the ones it would not offer.
+pub fn plan_packages(
+    home: &Path,
+    machine: &Machine,
+    ignore: &manifest::Ignore,
+    brew_trust: &[String],
+) -> Result<ReconcilePlan> {
+    plan_with(home, machine, ignore, brew_trust, false, false)
+}
+
+fn plan_with(
+    home: &Path,
+    machine: &Machine,
+    ignore: &manifest::Ignore,
+    brew_trust: &[String],
+    seed: bool,
+    desktop: bool,
+) -> Result<ReconcilePlan> {
+    let dconf = || -> Result<Vec<DconfPlan>> {
+        if desktop {
+            dconf_plans(home, machine)
+        } else {
+            Ok(Vec::new())
+        }
+    };
     // No `brewfile` → nowhere to write an absorbed package, so the package half
     // is skipped rather than fatal: a desktop machine whose packages all come
     // from bundles can still reconcile its dconf snapshots. The CLI says so.
@@ -404,7 +604,7 @@ pub fn plan(
             rpm_drops: providers::rpm_ostree_machine_absent(&machine.rpm_ostree),
             system_adds: system.0,
             system_drops: system.1,
-            dconf: dconf_plans(home, machine)?,
+            dconf: dconf()?,
         });
     };
 
@@ -558,7 +758,7 @@ pub fn plan(
         system_drops: system.1,
         remote_adds: providers::remotes_extras(&providers::effective_remotes(home, machine)?, ignore, &machine.name),
         remote_drops: machine_remote_drops(machine),
-        dconf: dconf_plans(home, machine)?,
+        dconf: dconf()?,
     })
 }
 

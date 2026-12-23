@@ -6,7 +6,7 @@
 # The machine: `tree` declared; `jq` installed by hand (it pulls in `oniguruma`);
 # `bc` an orphan from before (installed, then marked as nobody's request — `brew
 # autoremove` would take it, and nothing temper does may); `nvtop` retired and
-# never installed.
+# never installed. Last, `settle` keeps one hand install and removes another.
 set -u
 export TEMPER_DIR=$HOME/spec
 NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" >/tmp/brew-install.log 2>&1 \
@@ -61,9 +61,20 @@ brewfile tree
 temper prune --yes >/tmp/p3.out 2>&1
 { ! has jq && ! has oniguruma && has bc; } && freed=yes || freed=no
 
-echo "install=$install declared=$declared drift=[$drift] adds=[$adds] seeded=[$seeded] plan=[$plan] prune=$prune pruned=$pruned kept=$kept after=[$after] reinst=$reinst undone=$undone kept_after_undo=$kept2 marked=$marked dropped=[$dropped] plan2=[$plan2] demoted=$demoted held=$held after2=[$after2] freed=$freed"
+# settle: jq kept (it joins the Brewfile), hello not agreed (removed); the
+# orphan is not an extra and stays. One undo reverts the Brewfile edit.
+q brew install jq; q brew install hello
+temper --json settle --yes --add jq >/tmp/s.json 2>/tmp/s.err; settle=$?
+grep -q '^brew "jq"' "$TEMPER_DIR/brewfiles/m" && has jq && s_keep=yes || s_keep=no
+has hello && s_drop=no || s_drop=yes
+has bc && kept3=yes || kept3=no
+temper undo </dev/null >/tmp/u2.out 2>&1
+grep -q '"jq"' "$TEMPER_DIR/brewfiles/m" && s_undo=no || s_undo=yes
+
+echo "install=$install declared=$declared drift=[$drift] adds=[$adds] seeded=[$seeded] plan=[$plan] prune=$prune pruned=$pruned kept=$kept after=[$after] reinst=$reinst undone=$undone kept_after_undo=$kept2 marked=$marked dropped=[$dropped] plan2=[$plan2] demoted=$demoted held=$held after2=[$after2] freed=$freed settle=$settle s_keep=$s_keep s_drop=$s_drop kept_after_settle=$kept3 s_undo=$s_undo"
 [ "$install" = 0 ] && [ "$declared" = yes ] && [ "$drift" = "brew jq" ] && [ "$adds" = 'brew "jq"' ] \
   && [ "$seeded" = "jq,tree," ] && [ "$plan" = "jq|brew oniguruma|" ] && [ "$prune" = 0 ] && [ "$pruned" = yes ] \
   && [ "$kept" = yes ] && [ -z "$after" ] && [ "$reinst" = yes ] && [ "$undone" = yes ] && [ "$kept2" = yes ] \
   && [ "$marked" = yes ] && [ "$dropped" = "brew oniguruma" ] && [ "$plan2" = "||brew oniguruma" ] \
-  && [ "$demoted" = yes ] && [ "$held" = yes ] && [ -z "$after2" ] && [ "$freed" = yes ]
+  && [ "$demoted" = yes ] && [ "$held" = yes ] && [ -z "$after2" ] && [ "$freed" = yes ] \
+  && [ "$settle" = 0 ] && [ "$s_keep" = yes ] && [ "$s_drop" = yes ] && [ "$kept3" = yes ] && [ "$s_undo" = yes ]
